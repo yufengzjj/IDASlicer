@@ -34,6 +34,7 @@ import ida_moves
 import ida_nalt
 import ida_name
 import ida_netnode
+import ida_offset
 import ida_pro
 import ida_range
 import ida_segment
@@ -1625,7 +1626,12 @@ def _named_types(tif, out: set[str]):
 def _referenced_types(out: dict) -> set[str]:
     """Names of the types the rest of an export_user_data() result refers to."""
     names = set()
-    decls = [decl for _, decl in out["applied_types"]]
+    decls = [decl for _, decl in out["applied_types"] + out.get("auto_types", [])]
+    for _, _, form, *extra in out.get("operands", []):
+        if form == "enum":
+            names.add(extra[0])
+        elif form == "stroff":
+            names.update(extra[0])
     for func in out["decompiler"] or []:
         decls += [v["type"] for v in func.get("lvars", {}).get("vars", []) if v["type"]]
         decls += [decl for _, _, decl in func.get("calls", [])]
@@ -1666,26 +1672,78 @@ def _export_functions(out: dict, ranges: list[tuple[int, int]]):
                     out["func_comments"].append([start, rpt, text])
 
 
-def _export_heads(out: dict, ranges: list[tuple[int, int]]):
-    names = {}
+# Only the forms that tie a number to an address or a type. The others (hex, char, ...) only change how
+# it is written; stack variables come back with IDA's frame analysis.
+_OP_FORMS = {
+    ida_bytes.FF_N_OFF: "offset",
+    ida_bytes.FF_N_ENUM: "enum",
+    ida_bytes.FF_N_STRO: "stroff",
+}
+
+
+def _export_operands(ea: int, flags: int, out: dict):
+    for n in range(ida_ida.UA_MAXOP):
+        form = _OP_FORMS.get((flags >> ida_bytes.get_operand_type_shift(n)) & ida_bytes.MS_N_TYPE)
+        if form is None:
+            continue
+        if form == "offset":
+            ri = ida_nalt.refinfo_t()  # ty:ignore[missing-argument]
+            if ida_nalt.get_refinfo(ri, ea, n):
+                target = None if ri.target == ida_idaapi.BADADDR else ri.target
+                out["operands"].append([ea, n, form, ri.flags, target, ri.base, ri.tdelta])
+                continue
+        elif form == "enum":
+            tid, serial = ida_bytes.get_enum_id(ea, n)
+            name = ida_typeinf.get_tid_name(tid)
+            if name:
+                out["operands"].append([ea, n, form, name, serial])
+                continue
+        else:
+            path, delta = ida_bytes.get_stroff_path(ea, n)  # ty:ignore[too-many-positional-arguments]
+            names = [ida_typeinf.get_tid_name(tid) for tid in path or []]
+            if names and all(names):
+                out["operands"].append([ea, n, form, names, delta])
+                continue
+        out["not_exported"].append(f"{hex(ea)}: the {form} form of operand {n}")
+
+
+def _export_type(ea: int, key: str, out: dict):
+    decl = _applied_type(ea)
+    if _parse_type(decl) is not None:
+        out[key].append([ea, decl])
+    else:
+        # E.g. an unnamed custom calling convention, printed as `callcnv_200`.
+        out["not_exported"].append(f"{hex(ea)}: type {decl}, which IDA cannot parse back")
+
+
+def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False):
+    names, auto_names = {}, {}
     for start_ea, end_ea in ranges:
         for ea in idautils.Heads(start_ea, end_ea):
-            if ida_bytes.has_user_name(ida_bytes.get_flags(ea)):
+            flags = ida_bytes.get_flags(ea)
+            if ida_bytes.has_user_name(flags) or (auto and ida_bytes.has_auto_name(flags)):
                 # A local label has no global name, and Names() leaves it out.
-                names[ea] = [ea, ida_name.get_ea_name(ea, ida_name.GN_LOCAL), not ida_name.get_ea_name(ea, 0)]
+                name = [ea, ida_name.get_ea_name(ea, ida_name.GN_LOCAL), not ida_name.get_ea_name(ea, 0)]
+                (names if ida_bytes.has_user_name(flags) else auto_names)[ea] = name
             # Functions, data, and call instructions given a call type.
             if ida_nalt.is_userti(ea):
-                decl = _applied_type(ea)
-                if _parse_type(decl) is not None:
-                    out["applied_types"].append([ea, decl])
-                else:
-                    # E.g. an unnamed custom calling convention, printed as `callcnv_200`.
-                    out["not_exported"].append(f"{hex(ea)}: type {decl}, which IDA cannot parse back")
+                _export_type(ea, "applied_types", out)
+            elif auto and ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), ea):  # ty:ignore[missing-argument]
+                _export_type(ea, "auto_types", out)
+            if auto:
+                _export_operands(ea, flags, out)
     # Names on bytes that are not item heads, e.g. unexplored ones.
     for ea, name in idautils.Names():
-        if ea not in names and _in_ranges(ea, ranges) and ida_bytes.has_user_name(ida_bytes.get_flags(ea)):
+        if ea in names or ea in auto_names or not _in_ranges(ea, ranges):
+            continue
+        flags = ida_bytes.get_flags(ea)
+        if ida_bytes.has_user_name(flags):
             names[ea] = [ea, name, False]
+        elif auto and ida_bytes.has_auto_name(flags):
+            auto_names[ea] = [ea, name, False]
     out["names"] = [names[ea] for ea in sorted(names)]
+    if auto:
+        out["auto_names"] = [auto_names[ea] for ea in sorted(auto_names)]
 
 
 def _export_patches(out: dict, ranges: list[tuple[int, int]]):
@@ -1774,7 +1832,7 @@ def _export_decompiler(func_starts: list[int], out: dict) -> list | None:
     return funcs
 
 
-def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]] | None = None) -> dict:
+def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]] | None = None, auto: bool = False) -> dict:
     """What the user added to the analysis -- patched bytes, names, types,
     function comments, bookmarks and decompiler edits -- for import_user_data()
     to apply to a fresh database of the same binary. IDA does
@@ -1782,7 +1840,8 @@ def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]
     export refers to go out, with what they depend on; `all_types` (default:
     the export_all_types setting) exports every one. `ranges` (sorted, disjoint
     `(start, end)` pairs) limits the export to what lies in them, functions by
-    their start."""
+    their start. `auto` adds what IDA's own analysis made: operand forms, and
+    the names and types IDA gave."""
     if all_types is None:
         all_types = SETTINGS["export_all_types"]
     input_file, input_md5 = source_binary()
@@ -1802,11 +1861,13 @@ def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]
         "bookmarks": [],
         "decompiler": None,
     }
+    if auto:
+        out.update({"operands": [], "auto_names": [], "auto_types": []})
     if ranges is None:
         ranges = [(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea())]
     _export_patches(out, ranges)
     _export_functions(out, ranges)
-    _export_heads(out, ranges)
+    _export_heads(out, ranges, auto)
     _export_bookmarks(out, ranges)
     out["decompiler"] = _export_decompiler([start for start, _ in out["functions"]], out)
     out["types"] = _export_types(None if all_types else _referenced_types(out))
@@ -1910,6 +1971,9 @@ def _within_ranges(data: dict, ranges: list[tuple[int, int]], delta: int) -> tup
         "func_comments": lambda item: item[0],
         "bookmarks": lambda item: item[1],
         "decompiler": lambda item: item["ea"],
+        "operands": lambda item: item[0],
+        "auto_names": lambda item: item[0],
+        "auto_types": lambda item: item[0],
     }
     out, skipped = dict(data), 0
     for key, address in where.items():
@@ -1980,6 +2044,38 @@ def _clear_func_bounds(start: int, end: int) -> collections.Counter:
     return done
 
 
+def _set_operand(ea: int, n: int, form: str, extra: list, delta: int) -> bool:
+    if form == "offset":
+        flags, target, base, tdelta = extra
+        ri = ida_nalt.refinfo_t()  # ty:ignore[missing-argument]
+        # A base of 0 is no address: a plain offset counts from 0 in any image.
+        ri.init(flags, base + delta if base else 0, ida_idaapi.BADADDR if target is None else target + delta, tdelta)
+        return ida_offset.op_offset_ex(ea, n, ri)
+    if form == "enum":
+        tid = ida_typeinf.get_named_type_tid(extra[0])
+        return tid != ida_idaapi.BADADDR and ida_bytes.op_enum(ea, n, tid, extra[1])
+    if form == "stroff":
+        names, sdelta = extra
+        path = [ida_typeinf.get_named_type_tid(name) for name in names]
+        insn = ida_ua.insn_t()  # ty:ignore[missing-argument]
+        return ida_idaapi.BADADDR not in path and ida_ua.decode_insn(insn, ea) > 0 and ida_bytes.op_stroff(insn, n, path, sdelta)  # ty:ignore[too-many-positional-arguments]
+    return False
+
+
+def _import_operands(data: dict, delta: int, check):
+    operands = data.get("operands", [])
+    if operands:
+        ida_auto.auto_wait()
+    for ea, n, form, *extra in operands:
+        ea += delta
+        what = f"{hex(ea)} operand {n}: {form} {extra}"
+        # On unexplored bytes the op_*() calls make data of their own choosing.
+        if not ida_bytes.is_head(ida_bytes.get_flags(ea)):
+            check(False, "operand form", f"{what}, but IDA made no item there")
+        else:
+            check(_set_operand(ea, n, form, extra, delta), "operand form", what)
+
+
 def import_user_data(data: dict, shift: bool = True, ranges: list[tuple[int, int]] | None = None) -> tuple[collections.Counter, list[str]]:
     """Apply an export_user_data() result to the open database; what the file
     holds wins over what is there. With `shift`, addresses move by the change
@@ -2046,23 +2142,31 @@ def import_user_data(data: dict, shift: bool = True, ranges: list[tuple[int, int
         elif pfn.end_ea != end:
             check(ida_funcs.set_func_end(start, end), "function", f"cannot move the end of {hex(start)} to {hex(end)}")
 
-    for ea, name, local in data.get("names", []):
-        ea += delta
-        flags = ida_name.SN_NOCHECK | ida_name.SN_NOWARN | (ida_name.SN_LOCAL if local else 0)
-        if ida_name.set_name(ea, name, flags):
-            done["name"] += 1
-        elif ida_name.set_name(ea, name, flags | ida_name.SN_FORCE):
-            done["name"] += 1
-            problems.append(f"name: {name} is taken, so {hex(ea)} is now {ida_name.get_ea_name(ea, ida_name.GN_LOCAL)}")
-        else:
-            problems.append(f"name: cannot name {hex(ea)} {name}")
+    for key, kind, auto in (("names", "name", 0), ("auto_names", "auto name", ida_name.SN_AUTO)):
+        for ea, name, local in data.get(key, []):
+            ea += delta
+            flags = ida_name.SN_NOCHECK | ida_name.SN_NOWARN | auto | (ida_name.SN_LOCAL if local else 0)
+            if ida_name.set_name(ea, name, flags):
+                done[kind] += 1
+            elif ida_name.set_name(ea, name, flags | ida_name.SN_FORCE):
+                done[kind] += 1
+                problems.append(f"{kind}: {name} is taken, so {hex(ea)} is now {ida_name.get_ea_name(ea, ida_name.GN_LOCAL)}")
+            else:
+                problems.append(f"{kind}: cannot name {hex(ea)} {name}")
 
-    for ea, decl in data.get("applied_types", []):
-        ea += delta
-        tif = _parse_type(decl)
-        # On a call instruction apply_tinfo() sets the type yet reports failure.
-        ok = tif is not None and (ida_typeinf.apply_tinfo(ea, tif, ida_typeinf.TINFO_DEFINITE) or _applied_type(ea) == decl)
-        check(ok, "type at address", f"{hex(ea)}: {decl}")
+    for key, kind, how in (
+        ("applied_types", "type at address", ida_typeinf.TINFO_DEFINITE),
+        ("auto_types", "auto type at address", ida_typeinf.TINFO_GUESSED),
+    ):
+        for ea, decl in data.get(key, []):
+            ea += delta
+            tif = _parse_type(decl)
+            # On a call instruction apply_tinfo() sets the type yet reports failure.
+            ok = tif is not None and (ida_typeinf.apply_tinfo(ea, tif, how) or _applied_type(ea) == decl)
+            check(ok, kind, f"{hex(ea)}: {decl}")
+
+    # After the functions and the types at addresses, which make instructions and data items.
+    _import_operands(data, delta, check)
 
     for ea, rpt, text in data.get("func_comments", []):
         pfn = ida_funcs.get_func(ea + delta)
@@ -2747,6 +2851,16 @@ class SlicerPluginForm(ida_kernwin.PluginForm):
             "and let IDA finish analysing it before it is saved."
         )
         type_layout.addWidget(self.slice_analysis_check)
+        self.slice_auto_check = QtWidgets.QCheckBox("With auto analysis")
+        self.slice_auto_check.setToolTip(
+            "Also carry what IDA's own analysis made within the listed ranges:\n"
+            "operands shown as offsets, enums and struct offsets, and the\n"
+            "names and types IDA gave. Instructions and data items are left to\n"
+            "IDA's analysis of the slice. Comes with the user analysis."
+        )
+        self.slice_auto_check.setEnabled(False)
+        self.slice_analysis_check.toggled.connect(self.slice_auto_check.setEnabled)
+        type_layout.addWidget(self.slice_auto_check)
         # A non-zero stretch factor takes all spare width, so the edit and button keep their natural size.
         type_layout.addStretch(1)
         self.layout.addLayout(type_layout)
@@ -2811,8 +2925,13 @@ class SlicerPluginForm(ida_kernwin.PluginForm):
             QtWidgets.QMessageBox.warning(self.parent, "Error", "Please enter a file type.")
             return
 
+        with_analysis = self.slice_analysis_check.isChecked()
         self.plugin.perform_slice(
-            self.table.entries, file_type_str, with_analysis=self.slice_analysis_check.isChecked(), program_name=self.program_edit.text()
+            self.table.entries,
+            file_type_str,
+            with_analysis=with_analysis,
+            program_name=self.program_edit.text(),
+            with_auto=with_analysis and self.slice_auto_check.isChecked(),
         )
 
     def on_save_seg_clicked(self):
@@ -3418,9 +3537,10 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         base_ftype = ftype_map.get(ftype_enum, "unknown")
         return f"{base_ftype}_{proc_name}"
 
-    def perform_slice(self, entries: list[SlicerEntry], file_type_str, with_analysis: bool = False, program_name: str = ""):
+    def perform_slice(self, entries: list[SlicerEntry], file_type_str, with_analysis: bool = False, program_name: str = "", with_auto: bool = False):
         """`program_name` becomes the slice's input file name and names the offered
-        .i64; empty keeps the template's."""
+        .i64; empty keeps the template's. `with_auto` adds IDA's own analysis to
+        the user analysis (see export_user_data); it needs `with_analysis`."""
         entries = _export_entries(entries)
         if not entries:
             print("No entries to slice.")
@@ -3449,7 +3569,7 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
 
         ida_kernwin.show_wait_box("Reading ranges...")
         try:
-            report = self._slice(entries, template_path, out_path, with_analysis, program_name)
+            report = self._slice(entries, template_path, out_path, with_analysis, program_name, with_analysis and with_auto)
         finally:
             ida_kernwin.hide_wait_box()
         if report is None:
@@ -3460,7 +3580,7 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         getattr(QtWidgets.QMessageBox, kind)(None, title, text)
 
     def _slice(
-        self, entries: list[SlicerEntry], template_path: str, out_path: str, with_analysis: bool, program_name: str
+        self, entries: list[SlicerEntry], template_path: str, out_path: str, with_analysis: bool, program_name: str, with_auto: bool
     ) -> tuple[str, str, str] | None:
         """The work of `perform_slice`, under its wait box. Returns what to report
         as (QMessageBox method, title, text), or None when the user cancelled."""
@@ -3493,8 +3613,8 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
 
         analysis = None
         if with_analysis:
-            ida_kernwin.replace_wait_box("Exporting the user analysis...")
-            data = export_user_data(ranges=_merge_intervals((e.start, e.end) for e in entries))
+            ida_kernwin.replace_wait_box("Exporting the analysis..." if with_auto else "Exporting the user analysis...")
+            data = export_user_data(ranges=_merge_intervals((e.start, e.end) for e in entries), auto=with_auto)
             # The slice's bytes already hold the patched values, where import
             # would look for the original ones.
             data["patches"] = []
@@ -3551,7 +3671,8 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         if with_analysis:
             reports = [json.loads(line.removeprefix(WORKER_ANALYSIS)) for line in output.splitlines() if line.startswith(WORKER_ANALYSIS)]
             done, failed = (reports[-1]["done"], reports[-1]["problems"]) if reports else ({}, ["the worker did not report on it"])
-            lines = ["User analysis applied:"] + [f"  {kind}: {n}" for kind, n in sorted(done.items())]
+            heading = "User and auto analysis applied:" if with_auto else "User analysis applied:"
+            lines = [heading] + [f"  {kind}: {n}" for kind, n in sorted(done.items())]
             skipped = analysis[1]["not_exported"] if analysis else []
             printed = lines + failed + (["Not exported:", *skipped] if skipped else [])
             print("[IDASlicer] " + "\n".join(printed))

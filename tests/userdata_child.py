@@ -2,10 +2,11 @@
 idalib holds one database per process, and the tests' own is already open.
 `run()` runs this file as
 
-    python userdata_child.py <binary or .i64> <out.json> [--script edits.py] [--import export.json]
+    python userdata_child.py <binary or .i64> <out.json> [--script edits.py] [--import export.json] [--auto]
 
 which opens and analyses the file, runs the script (with `idaslicer` in its
-globals), imports the export, and writes {"problems", "export"} to out.json."""
+globals), imports the export, and writes {"problems", "export"} to out.json;
+with --auto the export holds IDA's own analysis too."""
 
 import argparse
 import json
@@ -17,12 +18,14 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def run(path, out, script=None, import_path=None) -> dict:
+def run(path, out, script=None, import_path=None, auto=False) -> dict:
     argv = [sys.executable, __file__, str(path), str(out)]
     if script:
         argv += ["--script", str(script)]
     if import_path:
         argv += ["--import", str(import_path)]
+    if auto:
+        argv.append("--auto")
     r = subprocess.run(argv, capture_output=True, text=True, timeout=300, check=False)
     if r.returncode != 0:
         raise AssertionError(f"userdata_child exited with {r.returncode:#x}:\n{r.stdout}\n{r.stderr}")
@@ -36,6 +39,7 @@ def main():
     p.add_argument("out")
     p.add_argument("--script")
     p.add_argument("--import", dest="import_path")
+    p.add_argument("--auto", action="store_true")
     args = p.parse_args()
 
     # As in conftest: no user plugins in the analysis, and a Qt stand-in.
@@ -61,7 +65,7 @@ def main():
     problems = []
     if args.import_path:
         _, problems = idaslicer.import_user_data(idaslicer.load_user_data(args.import_path))
-    result = {"problems": problems, "export": idaslicer.export_user_data()}
+    result = {"problems": problems, "export": idaslicer.export_user_data(auto=args.auto)}
     idapro.close_database(False)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f)
