@@ -49,10 +49,10 @@ def _operand_forms(data, ea):
 
 def test_export_auto_analysis(marks):
     data = idaslicer.export_user_data(auto=True)
-    assert [form[:2] for form in _operand_forms(data, marks["g_table"])] == [[0, "offset"]]
-    assert _operand_forms(data, marks["g_counter"]) == [[0, "enum", "SampleKind", 0]]
+    assert [form[:3] for form in _operand_forms(data, marks["g_table"])] == [[0, "offset", [8, 8]]]
+    assert _operand_forms(data, marks["g_counter"]) == [[0, "enum", [4, 4], "SampleKind", 0]]
     ea, n = marks["stroff"]
-    assert [n, "stroff", ["SampleNode"], 0] in _operand_forms(data, ea)
+    assert [n, "stroff", None, ["SampleNode"], 0] in _operand_forms(data, ea)
     assert [marks["table_entry"], "aTableEntry", False] in data["auto_names"]
     assert [marks["leaf"], idaslicer._applied_type(marks["leaf"])] in data["auto_types"]
     heads = {block.splitlines()[0] for block in idaslicer._type_blocks(data["types"])}
@@ -77,32 +77,42 @@ def test_import_restores_auto_analysis(marks):
     before = idaslicer.export_user_data(ranges=ranges, auto=True)
     for ea, n, *_ in before["operands"]:
         ida_bytes.clr_op_type(ea, n)
-    ida_name.del_global_name(marks["table_entry"])
+    # Data the analysis left unexplored, as a slice does with a pointer nothing in it refers to.
+    for start, end in ((marks["g_counter"], marks["g_counter"] + 4), (marks["g_table"], marks["g_table"] + 16)):
+        assert ida_bytes.del_items(start, ida_bytes.DELIT_SIMPLE, end - start)
+    # The names in another order, the way IDA's analysis of a slice can give them.
+    other = marks["leaf"] + 4
+    assert ida_name.set_name(marks["table_entry"], "aTableEntry_0", ida_name.SN_AUTO)
+    assert ida_name.set_name(other, "aTableEntry", ida_name.SN_AUTO)
     ida_nalt.del_tinfo(marks["leaf"])
     wiped = idaslicer.export_user_data(ranges=ranges, auto=True)
-    assert wiped["operands"] == wiped["auto_names"] == wiped["auto_types"] == []
+    assert wiped["operands"] == wiped["auto_types"] == []
 
     done, problems = idaslicer.import_user_data(json.loads(idaslicer.format_user_data(before)))
     assert problems == []
     assert done["auto name"] == len(before["auto_names"])
+    assert done["IDA's own name taken from another address"] == 1
+    assert not ida_bytes.has_any_name(ida_bytes.get_flags(other))
     assert done["auto type at address"] == len(before["auto_types"])
+    assert done["data item made for an operand"] == 3
     assert done["operand form"] == len(before["operands"])
     assert idaslicer.export_user_data(ranges=ranges, auto=True) == before
 
 
-def test_operand_form_without_an_item_is_reported(marks):
-    """The op_*() calls would make data of their own choosing on unexplored bytes."""
-    ea = marks["g_counter"]
-    data = idaslicer.export_user_data(ranges=[(ea, ea + 4)], auto=True)
-    assert ida_bytes.del_items(ea, ida_bytes.DELIT_SIMPLE, 4)
-    try:
-        done, problems = idaslicer.import_user_data(data)
-        assert done["operand form"] == 0
-        assert problems == [f"operand form: {hex(ea)} operand 0: enum ['SampleKind', 0], but IDA made no item there"]
-        assert ida_bytes.is_unknown(ida_bytes.get_flags(ea))
-    finally:
-        assert ida_bytes.create_dword(ea, 4)
-        assert ida_bytes.op_enum(ea, 0, ida_typeinf.get_named_type_tid("SampleKind"), 0)
+def test_operand_form_without_its_item_is_reported(db, marks):
+    """No instruction made, or the address inside another item: nothing is set or made there."""
+    unexplored, inside = db.ea("g_split") + 0x81, db.ea("g_msg") + 1
+    assert ida_bytes.is_unknown(ida_bytes.get_flags(unexplored))
+    assert ida_bytes.is_tail(ida_bytes.get_flags(inside))
+    operands = [[unexplored, 1, "stroff", None, ["SampleNode"], 0], [inside, 0, "offset", [8, 8], 9, None, 0, 0]]
+    done, problems = idaslicer.import_user_data({"imagebase": ida_nalt.get_imagebase(), "operands": operands})
+    assert done["operand form"] == done["data item made for an operand"] == 0
+    assert problems == [
+        f"operand form: {hex(unexplored)} operand 1: stroff [['SampleNode'], 0], but IDA made no instruction there",
+        f"operand form: {hex(inside)} operand 0: offset [9, None, 0, 0], but it lies inside an item IDA made",
+    ]
+    assert ida_bytes.is_unknown(ida_bytes.get_flags(unexplored))
+    assert ida_bytes.is_tail(ida_bytes.get_flags(inside))
 
 
 def test_slice_with_auto_analysis(marks, db, plugin, qt, tmp_path):

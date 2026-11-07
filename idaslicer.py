@@ -1627,7 +1627,7 @@ def _referenced_types(out: dict) -> set[str]:
     """Names of the types the rest of an export_user_data() result refers to."""
     names = set()
     decls = [decl for _, decl in out["applied_types"] + out.get("auto_types", [])]
-    for _, _, form, *extra in out.get("operands", []):
+    for _, _, form, _, *extra in out.get("operands", []):
         if form == "enum":
             names.add(extra[0])
         elif form == "stroff":
@@ -1682,6 +1682,9 @@ _OP_FORMS = {
 
 
 def _export_operands(ea: int, flags: int, out: dict):
+    """Each operand as [ea, n, form, data, *details]; `data` is None on an instruction, else the data
+    item's [size, element size], for an import to make it where analysis left the bytes unexplored."""
+    data = None if ida_bytes.is_code(flags) else [ida_bytes.get_item_size(ea), ida_bytes.get_data_elsize(ea, flags)]
     for n in range(ida_ida.UA_MAXOP):
         form = _OP_FORMS.get((flags >> ida_bytes.get_operand_type_shift(n)) & ida_bytes.MS_N_TYPE)
         if form is None:
@@ -1690,19 +1693,19 @@ def _export_operands(ea: int, flags: int, out: dict):
             ri = ida_nalt.refinfo_t()  # ty:ignore[missing-argument]
             if ida_nalt.get_refinfo(ri, ea, n):
                 target = None if ri.target == ida_idaapi.BADADDR else ri.target
-                out["operands"].append([ea, n, form, ri.flags, target, ri.base, ri.tdelta])
+                out["operands"].append([ea, n, form, data, ri.flags, target, ri.base, ri.tdelta])
                 continue
         elif form == "enum":
             tid, serial = ida_bytes.get_enum_id(ea, n)
             name = ida_typeinf.get_tid_name(tid)
             if name:
-                out["operands"].append([ea, n, form, name, serial])
+                out["operands"].append([ea, n, form, data, name, serial])
                 continue
         else:
             path, delta = ida_bytes.get_stroff_path(ea, n)  # ty:ignore[too-many-positional-arguments]
             names = [ida_typeinf.get_tid_name(tid) for tid in path or []]
             if names and all(names):
-                out["operands"].append([ea, n, form, names, delta])
+                out["operands"].append([ea, n, form, data, names, delta])
                 continue
         out["not_exported"].append(f"{hex(ea)}: the {form} form of operand {n}")
 
@@ -2066,14 +2069,23 @@ def _import_operands(data: dict, delta: int, check):
     operands = data.get("operands", [])
     if operands:
         ida_auto.auto_wait()
-    for ea, n, form, *extra in operands:
+    for ea, n, form, item, *extra in operands:
         ea += delta
         what = f"{hex(ea)} operand {n}: {form} {extra}"
-        # On unexplored bytes the op_*() calls make data of their own choosing.
-        if not ida_bytes.is_head(ida_bytes.get_flags(ea)):
-            check(False, "operand form", f"{what}, but IDA made no item there")
-        else:
-            check(_set_operand(ea, n, form, extra, delta), "operand form", what)
+        flags = ida_bytes.get_flags(ea)
+        # Data nothing in the slice refers to, e.g. a pointer the source knew from its fixups, stays
+        # unexplored; the op_*() calls would make data of their own choosing there.
+        if item is not None and ida_bytes.is_unknown(flags):
+            size, elsize = item
+            dataflag = ida_bytes.get_flags_by_size(elsize)
+            made = dataflag != 0 and ida_bytes.create_data(ea, dataflag, size, ida_netnode.BADNODE)
+            if not check(made, "data item made for an operand", f"{what}: cannot make {size} bytes of {elsize}-byte data"):
+                continue
+        elif not ida_bytes.is_head(flags):
+            where = "it lies inside an item IDA made" if not ida_bytes.is_unknown(flags) else "IDA made no instruction there"
+            check(False, "operand form", f"{what}, but {where}")
+            continue
+        check(_set_operand(ea, n, form, extra, delta), "operand form", what)
 
 
 def import_user_data(data: dict, shift: bool = True, ranges: list[tuple[int, int]] | None = None) -> tuple[collections.Counter, list[str]]:
@@ -2146,6 +2158,14 @@ def import_user_data(data: dict, shift: bool = True, ranges: list[tuple[int, int
         for ea, name, local in data.get(key, []):
             ea += delta
             flags = ida_name.SN_NOCHECK | ida_name.SN_NOWARN | auto | (ida_name.SN_LOCAL if local else 0)
+            holder = ida_idaapi.BADADDR if local else ida_name.get_name_ea(ida_idaapi.BADADDR, name)
+            # IDA's analysis here may have named its items in another order, e.g. aText and aText_0 swapped.
+            if (
+                holder not in (ida_idaapi.BADADDR, ea)
+                and not ida_bytes.has_user_name(ida_bytes.get_flags(holder))
+                and ida_name.set_name(holder, "", ida_name.SN_NOWARN)
+            ):
+                done["IDA's own name taken from another address"] += 1
             if ida_name.set_name(ea, name, flags):
                 done[kind] += 1
             elif ida_name.set_name(ea, name, flags | ida_name.SN_FORCE):
