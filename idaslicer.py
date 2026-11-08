@@ -727,9 +727,9 @@ def reconstruct_func_range(start_ea) -> list[tuple[int, int]]:
 
         # Follow jump targets that stay within this procedure. Skip calls and
         # jumps that land on the start of another defined function (tail calls).
-        for xref in idautils.XrefsFrom(ea, 0):
-            if xref.type in (ida_xref.fl_JN, ida_xref.fl_JF) and not _is_other_func_start(xref.to):
-                stack.append(xref.to)
+        for to, xtype in _far_refs(ea):
+            if xtype in (ida_xref.fl_JN, ida_xref.fl_JF) and not _is_other_func_start(to):
+                stack.append(to)
 
         # IDA marks the next instruction as reached by flow only when this one
         # can fall through: not after RET, an unconditional or indirect jump, or
@@ -889,6 +889,32 @@ def check_func_range(
                 ranges.append(r)
 
 
+_CALLS = (ida_xref.fl_CN, ida_xref.fl_CF)
+
+
+def _far_refs(ea) -> list[tuple[int, int]]:
+    """IDA's far xrefs from `ea` as (target, type), plus a branch target operand
+    that no xref points at: `fl_CN` on a call, `fl_JN` otherwise. In a dyld shared
+    cache most calls and tail calls into a module loaded later carry no xref, and
+    objc analysis points an `objc_msgSend` call at the method it resolved -- often
+    in OBJC_UNDEF -- instead of the stub."""
+    refs = [(x.to, x.type) for x in idautils.XrefsFrom(ea, ida_xref.XREF_FAR)]
+    if not ida_bytes.is_code(ida_bytes.get_flags(ea)):
+        return refs
+    insn = ida_ua.insn_t()  # ty:ignore[missing-argument]
+    if ida_ua.decode_insn(insn, ea) == 0:
+        return refs
+    xtype = None
+    for op in insn.ops:
+        if op.type == idaapi.o_void:
+            break
+        if op.type in (idaapi.o_near, idaapi.o_far) and _code_head(op.addr) is not None and all(t != op.addr for t, _ in refs):
+            if xtype is None:
+                xtype = ida_xref.fl_CN if ida_idp.is_call_insn(ea) else ida_xref.fl_JN
+            refs.append((op.addr, xtype))
+    return refs
+
+
 def check_c_ref_range(
     ranges,
     addr: int,
@@ -899,14 +925,15 @@ def check_c_ref_range(
     origins: dict,
 ):
     """check code ref at addr"""
-    for ref in idautils.XrefsFrom(addr, ida_xref.XREF_FAR):
-        if cur_range[0] <= ref.to < cur_range[1]:
+    for to, xtype in _far_refs(addr):
+        if cur_range[0] <= to < cur_range[1]:
             continue
-        if ref.type in (ida_xref.fl_CN, ida_xref.fl_CF):
-            if funcs_to_export is not None:
-                funcs_to_export.add_closure(ref.to, origins, addr)
+        if xtype in _CALLS:
+            # A call into something that is not code (OBJC_UNDEF) has nothing to collect.
+            if funcs_to_export is not None and _code_head(to) is not None:
+                funcs_to_export.add_closure(to, origins, addr)
             continue
-        check_func_range(ranges, ref.to, cur_func, funcs_to_export, processed_ranges, origins, addr)
+        check_func_range(ranges, to, cur_func, funcs_to_export, processed_ranges, origins, addr)
 
 
 def check_orphan_jumps(
@@ -922,17 +949,17 @@ def check_orphan_jumps(
     e.g. after its bounds were set by hand. `_scan_worklist` checks only the
     last instruction of such a chunk for everything else."""
     for head in idautils.Heads(*cur_range):
-        for ref in idautils.XrefsFrom(head, ida_xref.XREF_FAR):
-            if ref.type not in (ida_xref.fl_JN, ida_xref.fl_JF) or cur_range[0] <= ref.to < cur_range[1]:
+        for to, xtype in _far_refs(head):
+            if xtype not in (ida_xref.fl_JN, ida_xref.fl_JF) or cur_range[0] <= to < cur_range[1]:
                 continue
-            if ida_funcs.get_func(ref.to) is None:
-                check_func_range(ranges, ref.to, cur_func, funcs_to_export, processed_ranges, origins, head)
+            if ida_funcs.get_func(to) is None:
+                check_func_range(ranges, to, cur_func, funcs_to_export, processed_ranges, origins, head)
 
 
 def _is_call(ea) -> bool:
     # A call followed by another function's start is a noreturn call IDA took
     # for one that returns, not a split function.
-    return any(x.type in (ida_xref.fl_CN, ida_xref.fl_CF) for x in idautils.XrefsFrom(ea, ida_xref.XREF_FAR))
+    return any(xtype in _CALLS for _, xtype in _far_refs(ea))
 
 
 def check_fall_through(
@@ -1170,16 +1197,16 @@ def get_recursive_functions(start_ea, origins: dict, ref_from: int | None = None
         to_export.append(func_ea)
 
         for head in idautils.FuncItems(func_ea):
-            for ref in idautils.XrefsFrom(head, ida_xref.XREF_FAR):
-                called_func = ida_funcs.get_func(ref.to)
+            for to, xtype in _far_refs(head):
+                called_func = ida_funcs.get_func(to)
                 if called_func and called_func.start_ea != func_ea:
                     if called_func.start_ea not in seen:
                         _record_origin(origins, called_func.start_ea, head)
                         stack.append(called_func.start_ea)
-                elif not called_func and ref.type in (ida_xref.fl_CN, ida_xref.fl_CF) and ref.to not in seen:
-                    _record_origin(origins, ref.to, head)
-                    seen.add(ref.to)
-                    to_export.append(ref.to)
+                elif not called_func and xtype in _CALLS and to not in seen and _code_head(to) is not None:
+                    _record_origin(origins, to, head)
+                    seen.add(to)
+                    to_export.append(to)
 
     return to_export
 

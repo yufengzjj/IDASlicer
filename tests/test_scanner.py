@@ -333,3 +333,63 @@ def test_no_fall_through_after_call_into_function(db, callee_a_cut):
     assert ida_funcs.add_func(cut)
     got = coverage(idaslicer.collect_function_ranges(start))
     assert got.covers(start, cut) and not got.covers(cut, cut + 1)
+
+
+@pytest.fixture(params=["no_xref", "xref_to_data"])
+def leaf_call_unrecorded(db, request):
+    """callee_a's call to leaf with no xref to leaf, as in a dyld shared cache;
+    `xref_to_data` gives it one to data instead, as objc analysis points an
+    objc_msgSend call into OBJC_UNDEF."""
+    leaf, other = db.ea("leaf"), db.ea("g_unused")
+    call = next(
+        h
+        for h in idautils.FuncItems(db.ea("callee_a"))
+        if any(x.to == leaf and x.type == ida_xref.fl_CN for x in idautils.XrefsFrom(h, ida_xref.XREF_FAR))
+    )
+    ida_xref.del_cref(call, leaf, False)
+    if request.param == "xref_to_data":
+        assert ida_xref.add_cref(call, other, ida_xref.fl_CN)
+    assert all(x.to != leaf for x in idautils.XrefsFrom(call, ida_xref.XREF_FAR))
+    yield call
+    ida_xref.del_cref(call, other, False)
+    assert ida_xref.add_cref(call, leaf, ida_xref.fl_CN)
+    assert not ida_bytes.is_code(ida_bytes.get_flags(other))
+
+
+def test_call_without_xref(db, leaf_call_unrecorded):
+    got = db.covered(idaslicer.collect_recursive_ranges(db.ea("callee_a")), SYMBOLS)
+    assert got == {"callee_a", "leaf", "g_counter"}
+
+
+def test_call_without_xref_outside_a_function(db, leaf_call_unrecorded):
+    f = ida_funcs.get_func(db.ea("callee_a"))
+    got = db.covered(idaslicer.collect_recursive_ranges_from_ranges([(f.start_ea, f.end_ea)]), SYMBOLS)
+    assert got == {"callee_a", "leaf", "g_counter"}
+
+
+@pytest.fixture
+def tail_call_unrecorded(db):
+    """tailer's tail call to tail_target with no xref, as in a dyld shared cache."""
+    dst = db.ea("tail_target")
+    jump, xtype = next((h, x.type) for h in idautils.FuncItems(db.ea("tailer")) for x in idautils.XrefsFrom(h, ida_xref.XREF_FAR) if x.to == dst)
+    assert xtype == ida_xref.fl_JN
+    ida_xref.del_cref(jump, dst, False)
+    assert all(x.to != dst for x in idautils.XrefsFrom(jump, ida_xref.XREF_FAR))
+    yield
+    assert ida_xref.add_cref(jump, dst, xtype)
+
+
+def test_tail_call_without_xref(db, tail_call_unrecorded):
+    assert "tail_target" in db.covered(idaslicer.collect_recursive_ranges(db.ea("tailer")), SYMBOLS)
+
+
+def test_tail_call_without_xref_outside_a_function(db, tail_call_unrecorded):
+    f = ida_funcs.get_func(db.ea("tailer"))
+    assert "tail_target" in db.covered(idaslicer.collect_recursive_ranges_from_ranges([(f.start_ea, f.end_ea)]), SYMBOLS)
+
+
+def test_no_fall_through_after_call_without_xref(db, callee_a_cut, leaf_call_unrecorded):
+    start, cut, _ = callee_a_cut
+    assert ida_funcs.add_func(cut)
+    got = coverage(idaslicer.collect_function_ranges(start))
+    assert got.covers(start, cut) and not got.covers(cut, cut + 1)
