@@ -749,10 +749,10 @@ class _ScanResult(NamedTuple):
 
 
 class ScanCancelled(Exception):
-    """The user cancelled a scan. `ranges` is what it had collected by then."""
+    """The user cancelled a scan or an export. `ranges` is what a scan had collected by then."""
 
     def __init__(self, ranges=None):
-        super().__init__("scan cancelled")
+        super().__init__("cancelled")
         self.ranges = ranges or []
 
 
@@ -1598,7 +1598,25 @@ def _loc_from_json(j: list, delta: int):
     return loc
 
 
-def _export_types(names: set[str] | None = None) -> list[str]:
+def _no_progress(what: str, done: int, total: int):
+    pass
+
+
+def _export_progress(title: str):
+    """A `progress` for export_user_data() that shows in the open wait box and raises ScanCancelled on Cancel."""
+
+    def report(what: str, done: int, total: int):
+        with _progress(lambda: f"{title}\n{what}: {done * 100 // max(total, 1)}%"):
+            _check_cancel()
+
+    return report
+
+
+# Heads and names between two progress reports.
+_REPORT_EVERY = 256
+
+
+def _export_types(names: set[str] | None = None, progress=_no_progress) -> list[str]:
     """Every local type, or only the named ones together with what they depend on."""
     til = ida_typeinf.get_idati()
     if names is None:
@@ -1621,7 +1639,9 @@ def _export_types(names: set[str] | None = None) -> list[str]:
             lines += [f"/* {ida_typeinf.get_type_ordinal(til, decl.split(' ', 1)[1].rstrip(';'))} */", decl]
     flags = ida_typeinf.PRTYPE_DEF | ida_typeinf.PRTYPE_MULTI | ida_typeinf.PRTYPE_TYPE | ida_typeinf.PRTYPE_SEMI
     flags |= ida_typeinf.PRTYPE_PRAGMA | ida_typeinf.PRTYPE_NOREGEX
-    for ordinal in map(int, parts[::2]):
+    ordinals = list(map(int, parts[::2]))
+    for i, ordinal in enumerate(ordinals):
+        progress("Local types", i, len(ordinals))
         tif = ida_typeinf.tinfo_t()  # ty:ignore[missing-argument]
         tif.get_numbered_type(til, ordinal)
         lines += [f"/* {ordinal} */", *tif._print(ida_typeinf.get_numbered_type_name(til, ordinal), flags, 2).splitlines()]
@@ -1650,7 +1670,7 @@ def _named_types(tif, out: set[str]):
                 _named_types(member.type, out)
 
 
-def _referenced_types(out: dict) -> set[str]:
+def _referenced_types(out: dict, progress=_no_progress) -> set[str]:
     """Names of the types the rest of an export_user_data() result refers to."""
     names = set()
     decls = [decl for _, decl in out["applied_types"] + out.get("auto_types", [])]
@@ -1663,7 +1683,8 @@ def _referenced_types(out: dict) -> set[str]:
         decls += [v["type"] for v in func.get("lvars", {}).get("vars", []) if v["type"]]
         decls += [decl for _, _, decl in func.get("calls", [])]
         names.update(form[7] for form in func.get("numforms", []) if form[7])
-    for decl in decls:
+    for i, decl in enumerate(decls):
+        progress("Types in use", i, len(decls))
         tif = _parse_type(decl)
         if tif is not None:
             _named_types(tif, names)
@@ -1681,14 +1702,16 @@ def _in_ranges(ea: int, ranges: list[tuple[int, int]]) -> bool:
     return i >= 0 and ea < ranges[i][1]
 
 
-def _export_functions(out: dict, ranges: list[tuple[int, int]]):
+def _export_functions(out: dict, ranges: list[tuple[int, int]], progress=_no_progress):
     seen = set()
+    done, total = 0, sum(end - start for start, end in ranges)
     for start_ea, end_ea in ranges:
         for start in idautils.Functions(start_ea, end_ea):
             # Functions() also yields the function containing start_ea.
             if start in seen or not start_ea <= start < end_ea:
                 continue
             seen.add(start)
+            progress("Functions", done + start - start_ea, total)
             pfn = ida_funcs.get_func(start)
             if pfn is None:
                 continue
@@ -1697,6 +1720,7 @@ def _export_functions(out: dict, ranges: list[tuple[int, int]]):
                 text = ida_funcs.get_func_cmt(pfn, rpt)
                 if text:
                     out["func_comments"].append([start, rpt, text])
+        done += end_ea - start_ea
 
 
 # Only the forms that tie a number to an address or a type. The others (hex, char, ...) only change how
@@ -1746,10 +1770,13 @@ def _export_type(ea: int, key: str, out: dict):
         out["not_exported"].append(f"{hex(ea)}: type {decl}, which IDA cannot parse back")
 
 
-def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False):
+def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False, progress=_no_progress):
     names, auto_names = {}, {}
+    done, total = 0, sum(end - start for start, end in ranges)
     for start_ea, end_ea in ranges:
-        for ea in idautils.Heads(start_ea, end_ea):
+        for i, ea in enumerate(idautils.Heads(start_ea, end_ea)):
+            if i % _REPORT_EVERY == 0:
+                progress("Names and types", done + ea - start_ea, total)
             flags = ida_bytes.get_flags(ea)
             if ida_bytes.has_user_name(flags) or (auto and ida_bytes.has_auto_name(flags)):
                 # A local label has no global name, and Names() leaves it out.
@@ -1762,8 +1789,11 @@ def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False):
                 _export_type(ea, "auto_types", out)
             if auto:
                 _export_operands(ea, flags, out)
+        done += end_ea - start_ea
     # Names on bytes that are not item heads, e.g. unexplored ones.
-    for ea, name in idautils.Names():
+    for i, (ea, name) in enumerate(idautils.Names()):
+        if i % _REPORT_EVERY == 0:
+            progress("Other names", i, ida_name.get_nlist_size())
         if ea in names or ea in auto_names or not _in_ranges(ea, ranges):
             continue
         flags = ida_bytes.get_flags(ea)
@@ -1836,11 +1866,12 @@ def _export_udcalls(ea: int) -> list:
     return [[cea, c.name, _type_decl(c.tif)] for cea, c in _hr_items("udcall_map", calls)]
 
 
-def _export_decompiler(func_starts: list[int], out: dict) -> list | None:
+def _export_decompiler(func_starts: list[int], out: dict, progress=_no_progress) -> list | None:
     if not ida_hexrays.init_hexrays_plugin():
         return None
     funcs = []
-    for ea in func_starts:
+    for i, ea in enumerate(func_starts):
+        progress("Decompiler edits", i, len(func_starts))
         item = {}
         lvars = _export_lvars(ea, out)
         if lvars is not None:
@@ -1862,7 +1893,7 @@ def _export_decompiler(func_starts: list[int], out: dict) -> list | None:
     return funcs
 
 
-def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]] | None = None, auto: bool = False) -> dict:
+def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]] | None = None, auto: bool = False, progress=_no_progress) -> dict:
     """What the user added to the analysis -- patched bytes, names, types,
     function comments, bookmarks and decompiler edits -- for import_user_data()
     to apply to a fresh database of the same binary. IDA does
@@ -1871,7 +1902,8 @@ def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]
     the export_all_types setting) exports every one. `ranges` (sorted, disjoint
     `(start, end)` pairs) limits the export to what lies in them, functions by
     their start. `auto` adds what IDA's own analysis made: operand forms, and
-    the names and types IDA gave."""
+    the names and types IDA gave. `progress(what, done, total)` is called
+    throughout and may raise to stop the export."""
     if all_types is None:
         all_types = SETTINGS["export_all_types"]
     input_file, input_md5 = source_binary()
@@ -1896,11 +1928,11 @@ def export_user_data(all_types: bool | None = None, ranges: list[tuple[int, int]
     if ranges is None:
         ranges = [(ida_ida.inf_get_min_ea(), ida_ida.inf_get_max_ea())]
     _export_patches(out, ranges)
-    _export_functions(out, ranges)
-    _export_heads(out, ranges, auto)
+    _export_functions(out, ranges, progress)
+    _export_heads(out, ranges, auto, progress)
     _export_bookmarks(out, ranges)
-    out["decompiler"] = _export_decompiler([start for start, _ in out["functions"]], out)
-    out["types"] = _export_types(None if all_types else _referenced_types(out))
+    out["decompiler"] = _export_decompiler([start for start, _ in out["functions"]], out, progress)
+    out["types"] = _export_types(None if all_types else _referenced_types(out, progress), progress)
     return out
 
 
@@ -2927,8 +2959,14 @@ class SlicerPluginForm(ida_kernwin.PluginForm):
         analysis_layout = QtWidgets.QHBoxLayout()
         self.export_analysis_button = QtWidgets.QPushButton("Export user analysis...")
         self.export_analysis_button.setToolTip("Save your names, types, function comments and decompiler edits to a file")
-        self.export_analysis_button.clicked.connect(lambda: self.plugin.export_analysis(self.analysis_ranges_check.isChecked()))
+        self.export_analysis_button.clicked.connect(
+            lambda: self.plugin.export_analysis(self.analysis_ranges_check.isChecked(), self.export_patches_check.isChecked())
+        )
         analysis_layout.addWidget(self.export_analysis_button)
+        self.export_patches_check = QtWidgets.QCheckBox("With patches")
+        self.export_patches_check.setChecked(True)
+        self.export_patches_check.setToolTip("Include the bytes patched in this database in the export. The automatic\nexport always includes them.")
+        analysis_layout.addWidget(self.export_patches_check)
         self.import_analysis_button = QtWidgets.QPushButton("Import user analysis...")
         self.import_analysis_button.setToolTip("Apply an exported analysis to this database, e.g. one rebuilt after a crash")
         self.import_analysis_button.clicked.connect(lambda: self.plugin.import_analysis(self.analysis_ranges_check.isChecked()))
@@ -3203,7 +3241,7 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
             return None
         return _merge_intervals((e.start, e.end) for e in self.entries)
 
-    def export_analysis(self, listed_ranges: bool = False):
+    def export_analysis(self, listed_ranges: bool = False, with_patches: bool = True):
         ranges = None
         if listed_ranges and (ranges := self._listed_ranges()) is None:
             return
@@ -3213,8 +3251,15 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
             return
         ida_kernwin.show_wait_box("Exporting user analysis...")
         try:
-            data = export_user_data(ranges=ranges)
+            data = export_user_data(ranges=ranges, progress=_export_progress("Exporting user analysis..."))
+            left_out = 0 if with_patches else len(data["patches"])
+            if not with_patches:
+                data["patches"] = []
+            ida_kernwin.replace_wait_box("Exporting user analysis...\nWriting the file")
             write_atomic(path, format_user_data(data))
+        except ScanCancelled:
+            print("[IDASlicer] Analysis export cancelled; no file written.")
+            return
         except Exception as e:  # noqa: BLE001
             print(f"[IDASlicer] Analysis export failed: {e}")
             QtWidgets.QMessageBox.critical(None, "Export failed", str(e))
@@ -3224,6 +3269,8 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         summary = f"Exported to {path}:\n{_userdata_counts(data)}"
         if ranges is not None:
             summary = f"Only what lies in {len(ranges)} ranges of the slicer list -- not a full backup.\n{summary}"
+        if left_out:
+            summary += f"\n\nLeft out: {left_out} patched byte runs (With patches is off)."
         if data["not_exported"]:
             summary += "\n\nNot exported:\n" + "\n".join(data["not_exported"])
         print(f"[IDASlicer] {summary}")
@@ -3660,8 +3707,11 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
 
         analysis = None
         if with_analysis:
-            ida_kernwin.replace_wait_box("Exporting the analysis..." if with_auto else "Exporting the user analysis...")
-            data = export_user_data(ranges=_merge_intervals((e.start, e.end) for e in entries), auto=with_auto)
+            progress = _export_progress("Exporting the analysis..." if with_auto else "Exporting the user analysis...")
+            try:
+                data = export_user_data(ranges=_merge_intervals((e.start, e.end) for e in entries), auto=with_auto, progress=progress)
+            except ScanCancelled:
+                return None
             # The slice's bytes already hold the patched values, where import
             # would look for the original ones.
             data["patches"] = []

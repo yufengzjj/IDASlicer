@@ -172,6 +172,63 @@ def test_panel_exports_the_listed_ranges(edits, plugin, qt, tmp_path):
     assert [start for start, _ in data["functions"]] == [edits["leaf"]]
 
 
+def test_panel_exports_without_patches(edits, plugin, qt, tmp_path):
+    path = tmp_path / "analysis.json"
+    qt.files.files = [str(path)]
+    plugin.export_analysis(with_patches=False)
+    assert qt.box.calls[-1][:2] == ("information", "Analysis exported"), qt.box.calls
+    full = idaslicer.export_user_data()
+    assert f"Left out: {len(full['patches'])} patched byte runs" in qt.box.calls[-1][2]
+    assert full["patches"] != []
+    full["patches"] = []
+    assert path.read_text(encoding="utf-8") == idaslicer.format_user_data(full)
+
+
+@pytest.fixture
+def wait_box(monkeypatch):
+    shown = []
+    monkeypatch.setattr(idaslicer, "_UI_INTERVAL", 0)
+    monkeypatch.setattr(idaslicer.ida_kernwin, "replace_wait_box", shown.append)
+    return shown
+
+
+def test_panel_export_shows_progress(edits, plugin, qt, tmp_path, wait_box):
+    qt.files.files = [str(tmp_path / "analysis.json")]
+    plugin.export_analysis()
+    assert qt.box.calls[-1][:2] == ("information", "Analysis exported"), qt.box.calls
+    steps = [s.split("\n")[1].split(":")[0] for s in wait_box]
+    assert list(dict.fromkeys(steps)) == [
+        "Functions",
+        "Names and types",
+        "Other names",
+        "Decompiler edits",
+        "Types in use",
+        "Local types",
+        "Writing the file",
+    ]
+    percents = [int(s.rsplit(" ", 1)[1].rstrip("%")) for s in wait_box[:-1]]
+    assert all(0 <= p <= 100 for p in percents)
+
+
+@pytest.mark.parametrize("step", ["Functions", "Names and types", "Decompiler edits", "Local types"])
+def test_panel_export_cancelled(edits, plugin, qt, tmp_path, monkeypatch, wait_box, step):
+    path = tmp_path / "analysis.json"
+    path.write_text("previous", encoding="utf-8")
+    qt.files.files = [str(path)]
+    monkeypatch.setattr(idaslicer.ida_kernwin, "user_cancelled", lambda: step in wait_box[-1])
+    plugin.export_analysis()
+    assert step in wait_box[-1]
+    assert qt.box.calls == []
+    assert os.listdir(tmp_path) == ["analysis.json"]
+    assert path.read_text(encoding="utf-8") == "previous"
+
+
+def test_export_without_a_wait_box_leaves_the_ui_alone(edits, monkeypatch, wait_box):
+    monkeypatch.setattr(idaslicer.ida_kernwin, "user_cancelled", lambda: pytest.fail("asked the UI"))
+    idaslicer.export_user_data()
+    assert wait_box == []
+
+
 def _wipe(e):
     """Undo or overwrite every edit, the way a rebuilt database lacks them."""
     for i in range(len(e["original"])):
