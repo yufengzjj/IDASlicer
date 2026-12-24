@@ -585,7 +585,7 @@ def _read_range(ea: int, size: int) -> tuple[bytes | None, list[tuple[int, int]]
     return (content if runs else b""), runs
 
 
-# Scanner tuning and the analysis auto-export, edited via the panel's Settings
+# Scanner tuning and analysis export options, edited via the panel's Settings
 # button and persisted globally in idaslicer_config.json.
 #
 # Module-level rather than plugin attributes because the scanner is a tree of
@@ -595,16 +595,12 @@ def _read_range(ea: int, size: int) -> tuple[bytes | None, list[tuple[int, int]]
 class Settings(TypedDict):
     max_explore_len: int
     skip_named_data: bool
-    autosave_minutes: int
-    autosave_keep: int
     export_all_types: bool
 
 
 DEFAULT_SETTINGS: Settings = {
     "max_explore_len": 128,
     "skip_named_data": False,
-    "autosave_minutes": 0,
-    "autosave_keep": 10,
     "export_all_types": False,
 }
 SETTINGS = DEFAULT_SETTINGS.copy()
@@ -625,10 +621,6 @@ def _apply_stored_settings(stored):
     for key in ("skip_named_data", "export_all_types"):
         val = stored.get(key)
         if isinstance(val, bool):
-            SETTINGS[key] = val
-    for key, low in (("autosave_minutes", 0), ("autosave_keep", 1)):
-        val = stored.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= low:
             SETTINGS[key] = val
 
 
@@ -1458,13 +1450,11 @@ _DECL_NAME = "__idaslicer_t"
 # which its parser rejects; it does take the function `void __cdecl __noreturn p(...)`.
 _FUNC_PTR_DECL = re.compile(rf"\(([^()*]*)\*{_DECL_NAME}\)")
 _PARAM_NAME = re.compile(r"(?<=[\s*&])[A-Za-z_]\w*(?=@<|[,)\[])")
-_AUTOSAVE_FILE = re.compile(r"\d{8}-\d{6}\.json")
 # print_decls() opens every type with a `/* <ordinal> */` line.
 _TYPE_BLOCK = re.compile(r"(?m)^/\* (\d+) \*/$")
 _FORWARD_DECL = re.compile(r"(?:struct|union|enum) [^{}]+;")
 # A member line of _export_types() output whose name ends the declarator: not a function pointer.
 _MEMBER = re.compile(r"(?m)^(?P<head>  \S.*?[\s*&])(?P<name>[A-Za-z_]\w*)(?P<dims>(?:\[\d*\])*)(?P<tail>(?: : \d+)?;.*)$")
-_AUTOSAVE_TICK_MS = 60_000
 _PROBLEMS_SHOWN = 20
 
 
@@ -2294,23 +2284,6 @@ def load_user_data(path: str) -> dict:
     return data
 
 
-def save_rotating(folder: str, text: str, keep: int) -> str | None:
-    """Write text to folder as <time>.json unless the newest file there already
-    holds it, then delete all but the `keep` newest. Returns the new file, if any."""
-    os.makedirs(folder, exist_ok=True)
-    old = sorted(f for f in os.listdir(folder) if _AUTOSAVE_FILE.fullmatch(f))
-    if old:
-        with open(os.path.join(folder, old[-1]), encoding="utf-8") as f:
-            if f.read() == text:
-                return None
-    name = time.strftime("%Y%m%d-%H%M%S") + ".json"
-    path = os.path.join(folder, name)
-    write_atomic(path, text)
-    for f in sorted({*old, name})[:-keep]:
-        os.remove(os.path.join(folder, f))
-    return path
-
-
 def _userdata_counts(data: dict) -> str:
     labels = {
         "patches": "patched byte runs",
@@ -2327,10 +2300,6 @@ def _userdata_counts(data: dict) -> str:
     return ", ".join(parts)
 
 
-def _autosave_dir() -> str:
-    return os.path.splitext(ida_loader.get_path(ida_loader.PATH_TYPE_IDB))[0] + ".userdata"
-
-
 def _slicer_list_path() -> str | None:
     """Where this database's slicer list lives: next to the database, so each
     slice keeps its own even though every slice from one template has the same input file."""
@@ -2340,50 +2309,6 @@ def _slicer_list_path() -> str | None:
 
 def _same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
-
-
-# Events that can change what export_user_data() writes, apart from decompiler
-# edits: those made through the API (scripts) raise no event at all.
-_IDB_CHANGE_EVENTS = (
-    "renamed",
-    "ti_changed",
-    "local_types_changed",
-    "local_type_renamed",
-    "byte_patched",
-    "func_added",
-    "func_deleted",
-    "func_updated",
-    "set_func_start",
-    "set_func_end",
-    "range_cmt_changed",
-    "bookmark_changed",
-)
-
-
-class _ChangeTracker:
-    """Whether the user's analysis may have changed since the last auto-export,
-    so it can skip walking every head of a database that did not."""
-
-    def __init__(self):
-        self.changed = True
-        self.decompiler = None  # the "decompiler" part of the last export
-
-        def note(_hooks, *args):
-            self.changed = True
-            return 0
-
-        self._hooks = type("_ChangeHooks", (ida_idp.IDB_Hooks,), dict.fromkeys(_IDB_CHANGE_EVENTS, note))()
-
-    def hook(self):
-        self._hooks.hook()
-
-    def unhook(self):
-        self._hooks.unhook()
-
-    def needs_export(self) -> bool:
-        # The decompiler part costs a few calls per function, not per head.
-        funcs = list(dict.fromkeys(idautils.Functions()))
-        return self.changed or _export_decompiler(funcs, {"not_exported": []}) != self.decompiler
 
 
 # --- UI Components ---
@@ -2782,7 +2707,7 @@ class SlicerTable(QtWidgets.QTableWidget):
 
 
 class SettingsDialog(QtWidgets.QDialog):
-    """Scanner tuning and the analysis auto-export, kept out of the entry Edit
+    """Scanner tuning and analysis export options, kept out of the entry Edit
     dialog because none of it applies to any one range."""
 
     def __init__(self, parent):
@@ -2824,21 +2749,6 @@ class SettingsDialog(QtWidgets.QDialog):
         hint.setEnabled(False)
         layout.addRow(hint)
 
-        self.autosave_spin = QtWidgets.QSpinBox()
-        self.autosave_spin.setRange(0, 24 * 60)
-        self.autosave_spin.setSuffix(" min")
-        self.autosave_spin.setSpecialValueText("Off")
-        self.autosave_spin.setValue(SETTINGS["autosave_minutes"])
-        self.autosave_spin.setToolTip(
-            "Export your names, types, function comments and decompiler edits to a folder next\n"
-            "to the database (<database>.userdata) this often, so they survive a\n"
-            "database IDA can no longer open. Skipped while auto-analysis runs, and\n"
-            "when nothing changed since the last export."
-        )
-        self.keep_spin = QtWidgets.QSpinBox()
-        self.keep_spin.setRange(1, 1000)
-        self.keep_spin.setValue(SETTINGS["autosave_keep"])
-        self.keep_spin.setToolTip("Older automatic exports are deleted. Exports made with the panel button are never deleted.")
         self.all_types_check = QtWidgets.QCheckBox("Export every local type")
         self.all_types_check.setChecked(SETTINGS["export_all_types"])
         self.all_types_check.setToolTip(
@@ -2848,8 +2758,6 @@ class SettingsDialog(QtWidgets.QDialog):
             "on to keep types nothing uses yet, or library types you edited that\n"
             "only IDA's own prototypes use."
         )
-        layout.addRow("Auto-export analysis every:", self.autosave_spin)
-        layout.addRow("Automatic exports to keep:", self.keep_spin)
         layout.addRow("", self.all_types_check)
 
         standard = QtWidgets.QDialogButtonBox.StandardButton
@@ -2862,16 +2770,12 @@ class SettingsDialog(QtWidgets.QDialog):
     def restore_defaults(self):
         self.explore_spin.setValue(DEFAULT_SETTINGS["max_explore_len"])
         self.skip_named_check.setChecked(DEFAULT_SETTINGS["skip_named_data"])
-        self.autosave_spin.setValue(DEFAULT_SETTINGS["autosave_minutes"])
-        self.keep_spin.setValue(DEFAULT_SETTINGS["autosave_keep"])
         self.all_types_check.setChecked(DEFAULT_SETTINGS["export_all_types"])
 
     def values(self) -> Settings:
         return {
             "max_explore_len": self.explore_spin.value(),
             "skip_named_data": self.skip_named_check.isChecked(),
-            "autosave_minutes": self.autosave_spin.value(),
-            "autosave_keep": self.keep_spin.value(),
             "export_all_types": self.all_types_check.isChecked(),
         }
 
@@ -2965,7 +2869,7 @@ class SlicerPluginForm(ida_kernwin.PluginForm):
         analysis_layout.addWidget(self.export_analysis_button)
         self.export_patches_check = QtWidgets.QCheckBox("With patches")
         self.export_patches_check.setChecked(True)
-        self.export_patches_check.setToolTip("Include the bytes patched in this database in the export. The automatic\nexport always includes them.")
+        self.export_patches_check.setToolTip("Include the bytes patched in this database in the export.")
         analysis_layout.addWidget(self.export_patches_check)
         self.import_analysis_button = QtWidgets.QPushButton("Import user analysis...")
         self.import_analysis_button.setToolTip("Apply an exported analysis to this database, e.g. one rebuilt after a crash")
@@ -2976,8 +2880,7 @@ class SlicerPluginForm(ida_kernwin.PluginForm):
             "Export or import only what lies in the ranges of the slicer list:\n"
             "carry this database's analysis into a slice made from them, or let an\n"
             "import touch nothing outside them. Functions count by their start;\n"
-            "local types have no address and are imported whole. The automatic\n"
-            "export always covers the whole database."
+            "local types have no address and are imported whole."
         )
         analysis_layout.addWidget(self.analysis_ranges_check)
         analysis_layout.addStretch(1)
@@ -3131,10 +3034,6 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         self.register_actions()
         self.hooks = SlicerUIHooks(self)  # ty:ignore[missing-argument]
         self.hooks.hook()
-        self._changes = _ChangeTracker()
-        self._changes.hook()
-        self._last_autosave = time.monotonic()
-        self._autosave_timer = ida_kernwin.register_timer(_AUTOSAVE_TICK_MS, self._autosave_tick)
         return ida_idaapi.PLUGIN_KEEP
 
     def _get_config_path(self):
@@ -3209,31 +3108,6 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
         self.unregister_actions()
         if hasattr(self, "hooks"):
             self.hooks.unhook()
-        if hasattr(self, "_changes"):
-            self._changes.unhook()
-        if getattr(self, "_autosave_timer", None):
-            ida_kernwin.unregister_timer(self._autosave_timer)
-
-    def _autosave_tick(self) -> int:
-        minutes = SETTINGS["autosave_minutes"]
-        if minutes and time.monotonic() - self._last_autosave >= minutes * 60 and ida_auto.auto_is_ok():
-            self._last_autosave = time.monotonic()
-            try:
-                self._autosave()
-            except Exception as e:  # noqa: BLE001 -- the timer must keep running
-                self._changes.changed = True
-                print(f"[IDASlicer] Analysis auto-export failed: {e}")
-        return _AUTOSAVE_TICK_MS
-
-    def _autosave(self):
-        if not self._changes.needs_export():
-            return
-        self._changes.changed = False
-        data = export_user_data()
-        self._changes.decompiler = data["decompiler"]
-        path = save_rotating(_autosave_dir(), format_user_data(data), SETTINGS["autosave_keep"])
-        if path:
-            print(f"[IDASlicer] Analysis auto-exported to {path}")
 
     def _listed_ranges(self) -> list[tuple[int, int]] | None:
         if not self.entries:

@@ -1,7 +1,6 @@
 import json
 import os
 import shutil
-import time
 
 import ida_auto
 import ida_bytes
@@ -615,21 +614,6 @@ def test_load_rejects(tmp_path, content):
         idaslicer.load_user_data(str(path))
 
 
-def test_save_rotating(tmp_path, monkeypatch):
-    clock = iter(f"20260101-0000{s:02d}" for s in range(60))
-    monkeypatch.setattr(idaslicer.time, "strftime", lambda fmt: next(clock))
-    folder = str(tmp_path / "a.userdata")
-    first = idaslicer.save_rotating(folder, "one", keep=2)
-    assert idaslicer.save_rotating(folder, "one", keep=2) is None
-    idaslicer.save_rotating(folder, "two", keep=2)
-    last = idaslicer.save_rotating(folder, "three", keep=2)
-    (tmp_path / "a.userdata" / "notes.txt").write_text("mine")
-    assert sorted(os.listdir(folder)) == ["20260101-000001.json", "20260101-000002.json", "notes.txt"]
-    assert not os.path.exists(first)
-    with open(last, encoding="utf-8") as f:
-        assert f.read() == "three"
-
-
 def test_panel_export_then_import_asks_about_another_binary(edits, plugin, qt, tmp_path):
     path = tmp_path / "analysis.json"
     qt.files.files = [str(path)]
@@ -644,60 +628,3 @@ def test_panel_export_then_import_asks_about_another_binary(edits, plugin, qt, t
     qt.box.answers["question"] = "Yes"
     plugin.import_analysis()
     assert qt.box.calls[-1][:2] == ("information", "Analysis imported")
-
-
-def test_autosave_skips_an_unchanged_database(edits, plugin, tmp_path, monkeypatch):
-    exports = []
-    real_export = idaslicer.export_user_data
-
-    def export():
-        exports.append(1)
-        if len(exports) == 3:
-            raise OSError("disk full")
-        return real_export()
-
-    monkeypatch.setattr(idaslicer, "export_user_data", export)
-    monkeypatch.setattr(idaslicer, "_autosave_dir", lambda: str(tmp_path / "a.userdata"))
-    monkeypatch.setitem(idaslicer.SETTINGS, "autosave_minutes", 1)
-    # Not hooked: `changed` is set by hand.
-    plugin._changes = idaslicer._ChangeTracker()
-    ida_auto.auto_wait()
-
-    def tick():
-        plugin._last_autosave = time.monotonic() - 3600
-        plugin._autosave_tick()
-        return len(exports)
-
-    assert tick() == 1
-    assert tick() == 1
-    # By name: an earlier test moved the image base.
-    assert ida_hexrays.rename_lvar(ida_name.get_name_ea(BADADDR, "root"), "count", "autosaved_var")
-    assert tick() == 2, "a decompiler edit made through the API raises no event"
-    assert tick() == 2
-    plugin._changes.changed = True
-    assert tick() == 3 and plugin._changes.changed, "a failed export must be retried"
-
-
-def test_change_tracker_notes_every_kind_of_edit(edits):
-    root, leaf, walk, msg = (ida_name.get_name_ea(BADADDR, n) for n in ("root", "my_leaf", "walk", "g_msg"))
-    assert BADADDR not in (root, leaf, walk, msg)
-    tracker = idaslicer._ChangeTracker()
-    tracker.hook()
-    try:
-        tracker.changed = False
-        idaslicer.export_user_data()
-        assert not tracker.changed, "exporting must not count as a change"
-        for kind, edit in [
-            ("name", lambda: ida_name.set_name(leaf, "tracked_leaf", ida_name.SN_NOCHECK)),
-            ("type", lambda: ida_typeinf.apply_tinfo(walk, idaslicer._parse_type("int __fastcall f(int a);"), ida_typeinf.TINFO_DEFINITE)),
-            ("local type", lambda: ida_typeinf.parse_decls(None, "struct Tracked { int t; };", None, ida_typeinf.HTI_DCL)),
-            ("patch", lambda: ida_bytes.patch_byte(msg, ord("J"))),
-            ("function comment", lambda: ida_funcs.set_func_cmt(ida_funcs.get_func(leaf), "tracked", True)),
-            ("function end", lambda: ida_funcs.set_func_end(leaf, ida_funcs.get_func(leaf).end_ea - 4)),
-            ("bookmark", lambda: idc.put_bookmark(root, 0, 0, 0, 4, "tracked")),
-        ]:
-            tracker.changed = False
-            edit()
-            assert tracker.changed, kind
-    finally:
-        tracker.unhook()
