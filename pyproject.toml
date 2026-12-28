@@ -8,6 +8,13 @@ dependencies = [
     "ida-domain>=0.4.0",
 ]
 
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["idaslicer"]
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.168.5",

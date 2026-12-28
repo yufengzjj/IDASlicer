@@ -1,3 +1,28 @@
+"""Cut functions and data out of a large IDA database into a small one that keeps their addresses, names, types and comments.
+
+In a script inside IDA, on the database that is open (it is only read; no window opens, the panel's list stays as it is):
+
+    import idaslicer
+    got = idaslicer.slice_database("D:/work/f.i64", ["main"], depth=1)   # main, what it calls one call down, and their data
+    got["ok"], got["report"]
+
+In Python outside IDA, on a database no one has open (the Python that IDA uses, with this package installed in it):
+
+    idaslicer.slice_database("D:/work/f.i64", [0x401000], database="D:/work/big.i64")
+
+or from a shell:
+
+    python -m idaslicer big.i64 f.i64 --func main --depth 1
+
+Where the host stops a script after a few seconds, pass wait=False and run the command it returns outside IDA:
+
+    got = idaslicer.slice_database("D:/work/f.i64", [0x401000], depth=1, wait=False)
+    got["run"]   # ["...python.exe", "...", ...]
+
+Patched bytes go in with their patched values. export_user_data() and import_user_data() carry what a person added to the analysis
+(names, types, comments, patches, decompiler edits) from one database of a binary to another.
+"""
+
 import bisect
 import collections
 import contextlib
@@ -17,8 +42,14 @@ import tempfile
 import threading
 import time
 import traceback
+import types
 from collections.abc import Callable, Iterable
 from typing import NamedTuple, TypedDict
+
+try:
+    import ida_idaapi
+except ImportError:
+    import idapro  # noqa: F401 -- outside IDA, it brings the ida_* modules
 
 import ida_auto
 import ida_bytes
@@ -44,12 +75,28 @@ import ida_xref
 import idaapi
 import idautils
 import idc
-from PySide6 import QtCore, QtWidgets
+
+try:
+    from PySide6 import QtCore, QtWidgets
+except ImportError:
+    # idalib's PySide6 refuses to import outside the GUI. Only the panel classes need Qt,
+    # and any name does as an empty class to define them.
+    class _NoQt(types.ModuleType):
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            setattr(self, name, type(name, (), {}))
+            return getattr(self, name)
+
+    QtCore, QtWidgets = _NoQt("QtCore"), _NoQt("QtWidgets")
 
 try:
     import ida_domain
 except ImportError:
     ida_domain = None
+
+# What help() shows.
+__all__ = ["export_user_data", "import_user_data", "slice_database"]
 
 WORKER_SCRIPT = """
 import sys
@@ -58,28 +105,11 @@ import pickle
 import os
 import time
 import traceback
-import types
 
 def progress(text):
     print("IDASLICER-PROGRESS: " + text, flush=True)
 
 def import_analysis(plugin_dir, data):
-    # idalib's PySide6 refuses to import outside the GUI, and the plugin needs
-    # Qt only to define its panel classes: any name will do as an empty class.
-    classes = {}
-
-    def lookup(name):
-        if name.startswith("__"):
-            raise AttributeError(name)
-        return classes.setdefault(name, type(name, (), {}))
-
-    qt = types.ModuleType("PySide6")
-    for sub in ("QtCore", "QtWidgets"):
-        module = types.ModuleType("PySide6." + sub)
-        module.__getattr__ = lookup
-        setattr(qt, sub, module)
-        sys.modules[module.__name__] = module
-    sys.modules["PySide6"] = qt
     sys.path.insert(0, plugin_dir)
     import ida_auto
     import idaslicer
@@ -200,7 +230,12 @@ def run_worker(data_path):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(1)
-    run_worker(sys.argv[1])
+    try:
+        run_worker(sys.argv[1])
+    finally:
+        if "--delete" in sys.argv:
+            os.remove(sys.argv[1])
+            os.remove(sys.argv[0])
 """
 # Must match what WORKER_SCRIPT prints and exits with.
 WORKER_PROBLEM = "IDASLICER-PROBLEM: "
@@ -349,7 +384,7 @@ def _run_worker(argv: list[str], env: dict) -> tuple[int | None, str]:
             status = line.removeprefix(WORKER_PROGRESS).strip()
         elif line:
             output.append(line)
-        if time.monotonic() - shown >= _UI_INTERVAL:
+        if _ui and time.monotonic() - shown >= _UI_INTERVAL:
             shown = time.monotonic()
             ida_kernwin.replace_wait_box(f"Creating the slice database...\n{status}")
             if ida_kernwin.user_cancelled():
@@ -751,6 +786,18 @@ class ScanCancelled(Exception):
 _UI_INTERVAL = 0.1
 _last_cancel_check = 0.0
 _status = None
+_ui = True
+
+
+@contextlib.contextmanager
+def _without_ui():
+    """No wait box and no question whether the user cancelled while the block runs."""
+    global _ui
+    saved, _ui = _ui, False
+    try:
+        yield
+    finally:
+        _ui = saved
 
 
 @contextlib.contextmanager
@@ -768,6 +815,8 @@ def _check_cancel():
     """Raise ScanCancelled if the user pressed Cancel on the wait box. Asks the
     UI at most every 0.1 s, since this sits in the scanner's inner loops."""
     global _last_cancel_check
+    if not _ui:
+        return
     now = time.monotonic()
     if now - _last_cancel_check < _UI_INTERVAL:
         return
@@ -1161,7 +1210,7 @@ def check_d_ref_range(
                     ranges.append(r)
 
 
-def get_recursive_functions(start_ea, origins: dict, ref_from: int | None = None, seen: set | None = None) -> list[int]:
+def get_recursive_functions(start_ea, origins: dict, ref_from: int | None = None, seen: set | None = None, depth: int | None = None) -> list[int]:
     """Start addresses of the functions reachable from `start_ea`, `start_ea`'s
     own function included. A call to code that no function owns is returned too,
     without walking into it: `_scan_func_ranges` reconstructs and scans it.
@@ -1171,22 +1220,25 @@ def get_recursive_functions(start_ea, origins: dict, ref_from: int | None = None
 
     Records each function's referrer into `origins` as it goes: the call graph is
     walked here, so this is the only place that knows which instruction reached a
-    given callee. `ref_from` is the referrer of `start_ea` itself (None at a seed)."""
+    given callee. `ref_from` is the referrer of `start_ea` itself (None at a seed).
+    `depth` is how many calls down to go; None is no limit."""
     if seen is None:
         seen = set()
     to_export = []
-    stack = collections.deque([start_ea])
+    stack = collections.deque([(start_ea, 0)])
     _record_origin(origins, start_ea, ref_from)
 
     while stack:
         _check_cancel()
-        ea = stack.popleft()
+        ea, level = stack.popleft()
         func = ida_funcs.get_func(ea)
         func_ea = func.start_ea if func else ea
         if func_ea in seen:
             continue
         seen.add(func_ea)
         to_export.append(func_ea)
+        if level == depth:
+            continue
 
         for head in idautils.FuncItems(func_ea):
             for to, xtype in _far_refs(head):
@@ -1194,7 +1246,7 @@ def get_recursive_functions(start_ea, origins: dict, ref_from: int | None = None
                 if called_func and called_func.start_ea != func_ea:
                     if called_func.start_ea not in seen:
                         _record_origin(origins, called_func.start_ea, head)
-                        stack.append(called_func.start_ea)
+                        stack.append((called_func.start_ea, level + 1))
                 elif not called_func and xtype in _CALLS and to not in seen and _code_head(to) is not None:
                     _record_origin(origins, to, head)
                     seen.add(to)
@@ -1781,10 +1833,14 @@ def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False, 
                 _export_operands(ea, flags, out)
         done += end_ea - start_ea
     # Names on bytes that are not item heads, e.g. unexplored ones.
-    for i, (ea, name) in enumerate(idautils.Names()):
-        if i % _REPORT_EVERY == 0:
-            progress("Other names", i, ida_name.get_nlist_size())
-        if ea in names or ea in auto_names or not _in_ranges(ea, ranges):
+    # IDA's list is sorted by address, and may hold millions.
+    named = range(ida_name.get_nlist_size())
+    spans = [range(*(bisect.bisect_left(named, ea, key=ida_name.get_nlist_ea) for ea in r)) for r in ranges]
+    for n, i in enumerate(itertools.chain.from_iterable(spans)):
+        if n % _REPORT_EVERY == 0:
+            progress("Other names", n, sum(map(len, spans)))
+        ea, name = ida_name.get_nlist_ea(i), ida_name.get_nlist_name(i)
+        if ea in names or ea in auto_names:
             continue
         flags = ida_bytes.get_flags(ea)
         if ida_bytes.has_user_name(flags):
@@ -1797,14 +1853,17 @@ def _export_heads(out: dict, ranges: list[tuple[int, int]], auto: bool = False, 
 
 
 def _export_patches(out: dict, ranges: list[tuple[int, int]]):
+    """Each run as [address, original bytes, patched bytes]; the original is empty where the bytes had no value."""
     runs = []
 
     def visit(ea, fpos, original, value):
-        if runs and runs[-1][0] + len(runs[-1][1]) == ea:
-            runs[-1][1].append(original)
+        # IDA gives an original out of a byte's range where there was no value (BSS).
+        kept = [original] if original <= 0xFF else []
+        if runs and runs[-1][0] + len(runs[-1][2]) == ea and bool(runs[-1][1]) == bool(kept):
+            runs[-1][1].extend(kept)
             runs[-1][2].append(value)
         else:
-            runs.append([ea, [original], [value]])
+            runs.append([ea, kept, [value]])
         return 0
 
     for start_ea, end_ea in ranges:
@@ -2036,7 +2095,7 @@ def _within_ranges(data: dict, ranges: list[tuple[int, int]], delta: int) -> tup
     out["patches"] = []
     for ea, original, patched in data.get("patches", []):
         original, patched, start = bytes.fromhex(original), bytes.fromhex(patched), ea + delta
-        cut = [(max(s, start), min(e, start + len(original))) for s, e in ranges]
+        cut = [(max(s, start), min(e, start + len(patched))) for s, e in ranges]
         cut = [(lo - start, hi - start) for lo, hi in cut if lo < hi]
         out["patches"] += [[ea + lo, original[lo:hi].hex(), patched[lo:hi].hex()] for lo, hi in cut]
         skipped += not cut
@@ -2160,8 +2219,13 @@ def import_user_data(data: dict, shift: bool = True, ranges: list[tuple[int, int
     for ea, original, patched in data.get("patches", []):
         ea += delta
         original, patched = bytes.fromhex(original), bytes.fromhex(patched)
-        found = bytes(ida_bytes.get_original_byte(ea + i) for i in range(len(original)))
-        if check(found == original, "patch", f"{hex(ea)}: the original bytes are {found.hex()} here, not {original.hex()}"):
+        here = [ida_bytes.get_original_byte(ea + i) if ida_bytes.is_loaded(ea + i) else -1 for i in range(len(patched))]
+        found = bytes(b for b in here if 0 <= b <= 0xFF)
+        if check(
+            found == original,
+            "patch",
+            f"{hex(ea)}: the original bytes are {found.hex() or 'without a value'} here, not {original.hex() or 'without one'}",
+        ):
             ida_bytes.patch_bytes(ea, patched)
 
     # Only declarations that differ from the database's own are parsed: IDA
@@ -3552,6 +3616,84 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
     ) -> tuple[str, str, str] | None:
         """The work of `perform_slice`, under its wait box. Returns what to report
         as (QMessageBox method, title, text), or None when the user cancelled."""
+        read = self._slice_payload(entries, out_path, with_analysis, program_name, with_auto)
+        if read is None:
+            return None
+        payload, problems = read
+        analysis = payload[-1]
+
+        try:
+            shutil.copy(template_path, out_path)
+        except OSError as e:
+            return "critical", "Error", f"Failed to copy template:\n{e}"
+        print(f"Copied template to {out_path}")
+
+        data_fd, data_path = tempfile.mkstemp(suffix=".pickle")
+        script_fd, script_path = tempfile.mkstemp(suffix=".py")
+        try:
+            with os.fdopen(data_fd, "wb") as f:
+                pickle.dump(payload, f)
+
+            with os.fdopen(script_fd, "w") as f:
+                f.write(WORKER_SCRIPT)
+
+            print(f"Running subprocess for database operations: {out_path}")
+            env = os.environ.copy()
+            keys_to_remove = [
+                "IDA_PYTHON_VERSION",
+                "IDA_PATH",
+                "IDAPYTHON_VERSION",
+                "PYTHONPATH",
+                "PYTHONHOME",
+            ]
+            for key in list(env.keys()):
+                if key == "IDADIR":
+                    continue
+                if "IDA" in key.upper() or key in keys_to_remove:
+                    env.pop(key, None)
+
+            if _ui:
+                ida_kernwin.replace_wait_box("Creating the slice database...")
+            returncode, output = _run_worker([_worker_python(), script_path, data_path], env)
+        except Exception as e:  # noqa: BLE001 -- shown to the user
+            return "critical", "Error", f"Error during subprocess orchestration:\n{e}"
+        finally:
+            if os.path.exists(data_path):
+                os.remove(data_path)
+            if os.path.exists(script_path):
+                os.remove(script_path)
+
+        if returncode is None:
+            _remove_database(out_path)
+            return None
+        if returncode not in (0, WORKER_EXIT_PROBLEMS):
+            return "critical", "Error", f"Subprocess failed:\n{output}"
+        problems += [line.removeprefix(WORKER_PROBLEM) for line in output.splitlines() if line.startswith(WORKER_PROBLEM)]
+        analysis_report = ""
+        if with_analysis:
+            reports = [json.loads(line.removeprefix(WORKER_ANALYSIS)) for line in output.splitlines() if line.startswith(WORKER_ANALYSIS)]
+            done, failed = (reports[-1]["done"], reports[-1]["problems"]) if reports else ({}, ["the worker did not report on it"])
+            heading = "User and auto analysis applied:" if with_auto else "User analysis applied:"
+            lines = [heading] + [f"  {kind}: {n}" for kind, n in sorted(done.items())]
+            skipped = analysis[1]["not_exported"] if analysis else []
+            printed = lines + failed + (["Not exported:", *skipped] if skipped else [])
+            print("[IDASlicer] " + "\n".join(printed))
+            for items, title in ((failed, "could not be applied"), (skipped, "were not exported")):
+                if items:
+                    shown = items[:_PROBLEMS_SHOWN]
+                    lines += [f"{len(items)} item(s) {title} (all are listed in the Output window):", *shown]
+                    if len(items) > len(shown):
+                        lines.append("...")
+            analysis_report = "\n\n" + "\n".join(lines)
+        if problems:
+            detail = "\n".join(problems)
+            return "warning", "Slice incomplete", f"Saved to:\n{out_path}\n\nThese ranges are missing or incomplete:\n{detail}{analysis_report}"
+        return "information", "Success", f"File saved to:\n{out_path}{analysis_report}"
+
+    def _slice_payload(
+        self, entries: list[SlicerEntry], out_path: str, with_analysis: bool, program_name: str, with_auto: bool
+    ) -> tuple[tuple, list[str]] | None:
+        """What the worker needs, and the ranges that could not be read; None when the user cancelled."""
         entries_data = []
         problems = []
         try:
@@ -3590,74 +3732,8 @@ class IDASlicerPlugin(ida_idaapi.plugin_t):
             # would look for the original ones.
             data["patches"] = []
             analysis = (os.path.dirname(os.path.realpath(__file__)), data)
-
-        try:
-            shutil.copy(template_path, out_path)
-        except OSError as e:
-            return "critical", "Error", f"Failed to copy template:\n{e}"
-        print(f"Copied template to {out_path}")
-
-        data_fd, data_path = tempfile.mkstemp(suffix=".pickle")
-        script_fd, script_path = tempfile.mkstemp(suffix=".py")
-        try:
-            with os.fdopen(data_fd, "wb") as f:
-                source = [name or "" for name in source_binary()]
-                pickle.dump((out_path, ida_ida.inf_get_cc_id(), ida_nalt.get_imagebase(), source, program_name, entries_data, analysis), f)
-
-            with os.fdopen(script_fd, "w") as f:
-                f.write(WORKER_SCRIPT)
-
-            print(f"Running subprocess for database operations: {out_path}")
-            env = os.environ.copy()
-            keys_to_remove = [
-                "IDA_PYTHON_VERSION",
-                "IDA_PATH",
-                "IDAPYTHON_VERSION",
-                "PYTHONPATH",
-                "PYTHONHOME",
-            ]
-            for key in list(env.keys()):
-                if key == "IDADIR":
-                    continue
-                if "IDA" in key.upper() or key in keys_to_remove:
-                    env.pop(key, None)
-
-            ida_kernwin.replace_wait_box("Creating the slice database...")
-            returncode, output = _run_worker([_worker_python(), script_path, data_path], env)
-        except Exception as e:  # noqa: BLE001 -- shown to the user
-            return "critical", "Error", f"Error during subprocess orchestration:\n{e}"
-        finally:
-            if os.path.exists(data_path):
-                os.remove(data_path)
-            if os.path.exists(script_path):
-                os.remove(script_path)
-
-        if returncode is None:
-            _remove_database(out_path)
-            return None
-        if returncode not in (0, WORKER_EXIT_PROBLEMS):
-            return "critical", "Error", f"Subprocess failed:\n{output}"
-        problems += [line.removeprefix(WORKER_PROBLEM) for line in output.splitlines() if line.startswith(WORKER_PROBLEM)]
-        analysis_report = ""
-        if with_analysis:
-            reports = [json.loads(line.removeprefix(WORKER_ANALYSIS)) for line in output.splitlines() if line.startswith(WORKER_ANALYSIS)]
-            done, failed = (reports[-1]["done"], reports[-1]["problems"]) if reports else ({}, ["the worker did not report on it"])
-            heading = "User and auto analysis applied:" if with_auto else "User analysis applied:"
-            lines = [heading] + [f"  {kind}: {n}" for kind, n in sorted(done.items())]
-            skipped = analysis[1]["not_exported"] if analysis else []
-            printed = lines + failed + (["Not exported:", *skipped] if skipped else [])
-            print("[IDASlicer] " + "\n".join(printed))
-            for items, title in ((failed, "could not be applied"), (skipped, "were not exported")):
-                if items:
-                    shown = items[:_PROBLEMS_SHOWN]
-                    lines += [f"{len(items)} item(s) {title} (all are listed in the Output window):", *shown]
-                    if len(items) > len(shown):
-                        lines.append("...")
-            analysis_report = "\n\n" + "\n".join(lines)
-        if problems:
-            detail = "\n".join(problems)
-            return "warning", "Slice incomplete", f"Saved to:\n{out_path}\n\nThese ranges are missing or incomplete:\n{detail}{analysis_report}"
-        return "information", "Success", f"File saved to:\n{out_path}{analysis_report}"
+        source = [name or "" for name in source_binary()]
+        return (out_path, ida_ida.inf_get_cc_id(), ida_nalt.get_imagebase(), source, program_name, entries_data, analysis), problems
 
     @staticmethod
     def _collect_names(start, end):
@@ -4121,5 +4197,150 @@ def add_ranges(ranges: Iterable[tuple[int, int]], label: str) -> tuple[int, int]
     return added, extended
 
 
+def slice_database(
+    out_path: str,
+    funcs: Iterable[int | str] = (),
+    ranges: Iterable[tuple[int, int]] = (),
+    depth: int | None = 0,
+    database: str = "",
+    wait: bool = True,
+    overwrite: bool = False,
+    file_type: str = "",
+) -> dict:
+    """Write a new database `out_path` (.i64) that holds only some functions of another, and the data they refer to.
+
+    funcs      the functions: an address in each, or its name. Code IDA made no function of is taken as far as it can be followed.
+    depth      how many calls down to take what they call: 0 none, None no limit.
+    ranges     (start, end) pairs of anything else wanted. What the code finds only at run time (a table reached through a register)
+               is not seen from the code, so give it here.
+    database   the .i64 to slice, for Python outside IDA; no one may have it open. Empty: the database open now.
+    wait       False where a script may run only for seconds: the slice is not made yet, and the result's `run` is the command (a list)
+               that makes it, to be run outside IDA. It exits with 0 when all went in, 2 when some ranges did not (each on an
+               IDASLICER-PROBLEM line), 1 when there is no slice.
+    overwrite  replace `out_path` where it is there already.
+    file_type  a template in obj_minis, say "elf_arm64", for a binary whose own type has none.
+
+    Returns a dict: `path`; `functions` and `ranges`, how many of each went in; `ok`, whether all of them did (None with wait=False);
+    `report`, what happened in words.
+
+    Raises ValueError where an address or a name is not in the database, there is no template, `out_path` is the database itself, or
+    `database` cannot be opened; FileExistsError where `out_path` is there and `overwrite` is not set."""
+    if database:
+        with _opened(database):
+            return slice_database(out_path, funcs, ranges, depth, wait=wait, overwrite=overwrite, file_type=file_type)
+    if not ida_loader.get_path(ida_loader.PATH_TYPE_IDB):
+        raise ValueError("no database is open: give `database`")
+    out_path = os.path.abspath(out_path)
+    if _same_path(out_path, ida_loader.get_path(ida_loader.PATH_TYPE_IDB)):
+        raise ValueError("cannot save the slice over the open database")
+    if os.path.exists(out_path) and not overwrite:
+        raise FileExistsError(f"{out_path} is there already: give another name, or overwrite=True")
+    plugin = object.__new__(IDASlicerPlugin)
+    plugin.entries = []
+    here = os.path.dirname(os.path.realpath(__file__))
+    file_type = file_type or plugin.detect_file_type()
+    template = os.path.join(here, "obj_minis", f"{file_type}.i64")
+    if not os.path.exists(template):
+        known = ", ".join(sorted(os.path.splitext(n)[0] for n in os.listdir(os.path.join(here, "obj_minis"))))
+        raise ValueError(f"no template for {file_type}: give file_type, one of {known}")
+    seeds, wanted = [_address(f) for f in funcs], list(ranges)
+    for ea in [*seeds, *(a for pair in wanted for a in (pair[0], pair[1] - 1))]:
+        if ida_segment.getseg(ea) is None:
+            raise ValueError(f"{ea:#x} is in no segment of the open database")
+
+    with _without_ui():
+        starts = {f for ea in seeds for f in get_recursive_functions(ea, {}, depth=depth)}
+        found = [r for f in sorted(starts) for r in collect_function_ranges(f)]
+        plugin._add_collected_ranges(found + _split_at_segments(wanted), recursive=False)
+        entries = _export_entries(plugin.entries)
+        if not entries:
+            raise ValueError("nothing to slice: give funcs or ranges")
+        out = {"path": out_path, "functions": len(starts), "ranges": len(entries)}
+        if wait:
+            made = plugin._slice(entries, template, out_path, True, "", True)
+            assert made is not None
+            kind, title, text = made
+            return out | {"ok": kind == "information", "report": f"{title}: {text}"}
+
+        read = plugin._slice_payload(entries, out_path, True, "", True)
+        assert read is not None
+        payload, problems = read
+        shutil.copy(template, out_path)
+        script, data = out_path + ".job.py", out_path + ".job.pickle"
+        with open(data, "wb") as f:
+            pickle.dump(payload, f)
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(WORKER_SCRIPT)
+        run = [_worker_python(), script, data, "--delete"]
+        return out | {"ok": None, "run": run, "report": "\n".join(["not made yet: run the command in `run` outside IDA", *problems])}
+
+
+def _address(func: int | str) -> int:
+    if isinstance(func, int):
+        return func
+    ea = ida_name.get_name_ea(idaapi.BADADDR, func)
+    if ea == idaapi.BADADDR:
+        raise ValueError(f"nothing is named {func}")
+    return ea
+
+
+@contextlib.contextmanager
+def _opened(path: str):
+    """The database at `path`, open in this process while the block runs; nothing is saved in it."""
+    if ida_kernwin.is_idaq() or ida_loader.get_path(ida_loader.PATH_TYPE_IDB):
+        raise ValueError("a database is open already: leave `database` out to slice that one")
+    if not path.lower().endswith((".i64", ".idb")) or not os.path.isfile(path):
+        raise ValueError(f"{path} is no IDA database")
+    import idapro
+
+    if idapro.open_database(os.path.abspath(path), False) != 0:
+        raise ValueError(f"cannot open {path}: it may be open in IDA")
+    try:
+        yield
+    finally:
+        idapro.close_database(False)
+
+
+def _split_at_segments(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """`ranges` cut where a segment ends, without what lies in none."""
+    out = []
+    for start, end in ranges:
+        while start < end:
+            seg = ida_segment.getseg(start) or ida_segment.get_next_seg(start)
+            if seg is None or seg.start_ea >= end:
+                break
+            out.append((max(start, seg.start_ea), min(end, seg.end_ea)))
+            start = seg.end_ea
+    return out
+
+
 def PLUGIN_ENTRY():
     return IDASlicerPlugin()  # ty:ignore[missing-argument]
+
+
+def _main() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m idaslicer", description="Slice a database no one has open. More in help(idaslicer).")
+    ap.add_argument("database")
+    ap.add_argument("out", help="the new database (.i64)")
+    ap.add_argument("--func", action="append", default=[], help="a function's name or an address in it (0x...); may be given again")
+    ap.add_argument("--range", action="append", default=[], help="start:end of anything else wanted; may be given again")
+    ap.add_argument("--depth", default="0", help='how many calls down to follow, or "all" (default 0)')
+    ap.add_argument("--file-type", default="", help="a template in obj_minis, where the binary's type has none")
+    ap.add_argument("--overwrite", action="store_true")
+    args = ap.parse_args()
+    try:
+        funcs = [int(f, 0) if f[:1].isdigit() else f for f in args.func]
+        ranges = [(int(a, 0), int(b, 0)) for a, b in (text.split(":") for text in args.range)]
+        depth = None if args.depth == "all" else int(args.depth)
+        got = slice_database(args.out, funcs, ranges, depth, args.database, overwrite=args.overwrite, file_type=args.file_type)
+    except (ValueError, FileExistsError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"{got['functions']} function(s), {got['ranges']} range(s)\n{got['report']}")
+    return 0 if got["ok"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

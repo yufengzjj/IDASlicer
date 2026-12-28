@@ -628,3 +628,20 @@ def test_panel_export_then_import_asks_about_another_binary(edits, plugin, qt, t
     qt.box.answers["question"] = "Yes"
     plugin.import_analysis()
     assert qt.box.calls[-1][:2] == ("information", "Analysis imported")
+
+
+def test_patch_where_there_was_no_value(db):
+    """IDA reports the original of such a byte as a number that is no byte."""
+    bss = db.ea("g_bss")
+    ida_bytes.patch_bytes(bss, b"AB")
+    data = idaslicer.export_user_data(ranges=[(bss, bss + 8)])
+    assert data["patches"] == [[bss, "", b"AB".hex()]]
+    assert idaslicer._within_ranges(data, [(bss + 1, bss + 8)], 0)[0]["patches"] == [[bss + 1, "", b"B".hex()]]
+    ida_bytes.del_value(bss)
+    ida_bytes.del_value(bss + 1)
+    assert not ida_bytes.is_loaded(bss)
+    done, problems = idaslicer.import_user_data(data)
+    assert done["patch"] == 1 and not [p for p in problems if p.startswith("patch")]
+    assert ida_bytes.get_bytes(bss, 2) == b"AB"
+    data["patches"][0][0] = db.ea("walk")
+    assert [p for p in idaslicer.import_user_data(data)[1] if p.startswith("patch")], "there are bytes there"

@@ -1,5 +1,6 @@
 import os
 import pickle
+import pydoc
 import shutil
 import subprocess
 import sys
@@ -297,3 +298,111 @@ def test_worker_keeps_64bit_code_in_pe_x64(tmp_path):
 def test_worker_hard_failure(tmp_path):
     r = _run_worker(tmp_path, tmp_path / "missing" / "slice.i64", [])
     assert r.returncode == 1
+
+
+@pytest.fixture
+def no_window(monkeypatch):
+    for name in ("show_wait_box", "replace_wait_box", "hide_wait_box", "user_cancelled"):
+        monkeypatch.setattr(idaslicer.ida_kernwin, name, lambda *a: pytest.fail("used the UI"))
+    monkeypatch.setattr(idaslicer, "_UI_INTERVAL", 0)
+
+
+def _contents(db, path, *names):
+    out = inspect(path, [(db.ea(n), db.ea(n) + 4) for n in names])
+    segs = [(s["start"], s["end"]) for s in out["segments"]]
+    return {n: any(s <= db.ea(n) < e for s, e in segs) for n in names}, out
+
+
+def test_slice_database(db, qt, tmp_path, no_window):
+    path = tmp_path / "one.i64"
+    got = idaslicer.slice_database(str(path), [db.ea("root") + 4])
+    assert got["ok"] and got["functions"] == 1 and not qt.box.calls, got
+    has, out = _contents(db, path, "root", "leaf")
+    assert has == {"root": True, "leaf": False}
+    assert out["ranges"][0] == values(db.ea("root"), db.ea("root") + 4)
+    assert out["names"]["root"] == db.ea("root")
+
+    with pytest.raises(FileExistsError):
+        idaslicer.slice_database(str(path), [db.ea("leaf")])
+    assert idaslicer.slice_database(str(path), [db.ea("leaf")], overwrite=True)["ok"]
+    assert _contents(db, path, "root", "leaf")[0] == {"root": False, "leaf": True}
+
+
+def test_slice_database_depth(db):
+    def functions(depth):
+        return {db.label(f) for f in idaslicer.get_recursive_functions(db.ea("root"), {}, depth=depth)}
+
+    every = functions(None)
+    assert functions(0) == {"root"} < functions(1) <= every
+    assert functions(100) == every
+
+
+def test_slice_database_in_two_steps(db, tmp_path, no_window, worker_runs):
+    path = tmp_path / "later.i64"
+    msg = db.ea("g_msg")
+    got = idaslicer.slice_database(str(path), [db.ea("leaf")], [(msg, msg + 4)], wait=False)
+    assert got["ok"] is None and not worker_runs
+    subprocess.run(got["run"], check=True, capture_output=True)
+    assert _contents(db, path, "leaf", "g_msg", "root")[0] == {"leaf": True, "g_msg": True, "root": False}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["later.i64"], "job files left behind"
+
+
+def test_slice_database_refuses(db, tmp_path):
+    out = str(tmp_path / "x.i64")
+    with pytest.raises(ValueError, match="open database"):
+        idaslicer.slice_database(ida_loader.get_path(ida_loader.PATH_TYPE_IDB), [db.ea("leaf")])
+    with pytest.raises(ValueError, match="no template for pe_x86"):
+        idaslicer.slice_database(out, [db.ea("leaf")], file_type="pe_x86")
+    with pytest.raises(ValueError, match="in no segment"):
+        idaslicer.slice_database(out, [ida_ida.inf_get_max_ea() + 0x1000])
+    with pytest.raises(ValueError, match="nothing is named nowhere"):
+        idaslicer.slice_database(out, ["nowhere"])
+    with pytest.raises(ValueError, match="open already"):
+        idaslicer.slice_database(out, ["leaf"], database=str(tmp_path / "other.i64"))
+    with pytest.raises(ValueError, match="nothing to slice"):
+        idaslicer.slice_database(out)
+    assert not os.path.exists(out)
+
+
+def test_slice_with_a_patched_byte_that_had_no_value(db, tmp_path):
+    bss = db.ea("g_bss")
+    ida_bytes.patch_bytes(bss, b"AB")
+    try:
+        got = idaslicer.slice_database(str(tmp_path / "bss.i64"), ranges=[(bss, bss + 4)])
+        assert got["ok"], got
+        assert inspect(got["path"], [(bss, bss + 4)])["ranges"] == [[0x41, 0x42, None, None]]
+    finally:
+        ida_bytes.del_value(bss)
+        ida_bytes.del_value(bss + 1)
+
+
+def _python(*argv, cwd):
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")} | {"PYTHONPATH": os.path.dirname(HERE)}
+    return subprocess.run([sys.executable, *argv], capture_output=True, text=True, check=False, env=env, cwd=cwd)
+
+
+def test_outside_ida(db, tmp_path):
+    source = tmp_path / "source.i64"
+    assert idaslicer.slice_database(str(source), ["root"], depth=None)["ok"]
+    before = source.read_bytes()
+
+    r = _python("-m", "idaslicer", "source.i64", "out.i64", "--func", "root", "--func", hex(db.ea("leaf")), cwd=tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "2 function(s)" in r.stdout
+    assert _contents(db, tmp_path / "out.i64", "root", "leaf")[0] == {"root": True, "leaf": True}
+
+    r = _python("-m", "idaslicer", "source.i64", "out.i64", "--func", "root", cwd=tmp_path)
+    assert r.returncode == 1 and "is there already" in r.stderr
+    code = "import idaslicer; print(idaslicer.slice_database('py.i64', ['leaf'], database='source.i64'))"
+    r = _python("-c", code, cwd=tmp_path)
+    assert "'ok': True" in r.stdout, r.stdout + r.stderr
+    assert source.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.i64", "py.i64", "source.i64"]
+
+
+def test_help_is_the_guide(db):
+    text = pydoc.plain(pydoc.render_doc(idaslicer))
+    for want in ("python -m idaslicer", "wait=False", "slice_database(", "database   the .i64", "export_user_data("):
+        assert want in text
+    assert "SlicerTable" not in text and "_scan_worklist" not in text
+    assert set(idaslicer.__all__) <= set(vars(idaslicer))

@@ -18,6 +18,22 @@ IDASlicer extracts and "slices" parts of a binary — functions, segments, or se
 - **Import `.seg` files (9.1+)**: load single or merged files back into a database, restoring bytes, segment attributes, and symbol names. Files are read as plain data only, so a crafted `.seg` cannot run code. Overlaps with existing segments are resolved by overwriting or by creating new segments for gaps. Imported ranges are merged into the slicer list as a whole — across all selected files and against the ranges already listed — so an import that abuts or overlaps an existing entry extends it instead of adding a second row.
 - **Export / import user analysis** (buttons in the panel): saves what you added to the analysis to a JSON file, so it survives a database IDA can no longer open — rebuild the database from the binary and import the file. It holds patched bytes, user-set names (global and local), types applied to functions, data and call instructions, function comments, bookmarks, function bounds, the local types the rest of the export uses, plus the types they depend on (IDA does not record which ones you wrote; turn on *Export every local type* in Settings to keep types nothing uses yet), and the decompiler's user edits: variable names, types and comments, variable mappings, pseudocode comments, labels, number formats, union selections and call types. Untick *With patches* to leave the patched bytes out of an export. *Only the listed ranges* (next to the buttons) limits an export or an import to the ranges in the slicer list, functions by their start: export it to carry a database's analysis into a slice made from those ranges (such a file is not a full backup), import it so that nothing outside them is touched. Local types have no address and are imported whole. IDA's own dummy names (`sub_`, `loc_`, …) are left out, and so are comments other than function comments and operand representations (enum, struct offset, forced): IDA and its loaders write most of those, and nothing marks the ones you wrote. The same works for analysis done in a slice: a slice keeps the source's addresses and image base, so its export imports straight back into the full database — except decompiler edits in a function the slice decompiles differently (e.g. its callees lie outside the slice). Slices made by older versions kept the addresses but not the image base; import tells the two cases apart by where the exported functions land, and asks when it cannot. On import the file wins over what the database holds, addresses follow a changed image base, and a different input binary is asked about first. A function's imported bounds make room for themselves: functions that start inside them are deleted, one reaching into them from before is cut back, tail chunks in them are detached, and the segments they span are merged into one (a function cannot cross a segment boundary); the import report counts each.
 
+## From a script or an agent
+
+```python
+import idaslicer
+
+idaslicer.slice_database("D:/work/f.i64", [0x401000], depth=1)  # a function, what it calls one call down, and their data
+```
+
+The open database is only read and no window opens. `help(idaslicer)` tells the rest, also how to slice a database without opening IDA, in Python or with `python -m idaslicer big.i64 small.i64 --func main --depth 1`.
+
+To import it from anywhere, install this folder into the Python that IDA uses (the templates stay in the folder, so it has to be an editable install):
+
+```
+python -m pip install --no-deps -e <this folder>
+```
+
 ## Requirements
 
 - **IDA Pro 9.1+** for the database create/import features (uses the `ida_domain` API). The other features work on earlier 9.x.
